@@ -1,9 +1,16 @@
-# 🍎 AirBridge
+<div align="center">
 
-> 安卓原生 **Apple AirDrop（隔空投送）** 跨生态互传工具。
+<img src="docs/icon.svg" width="96" height="96" alt="AirBridge Icon" />
+
+# AirBridge
+
+安卓原生 **Apple AirDrop（隔空投送）** 跨生态互传工具。
 
 [![Latest Release](https://img.shields.io/github/v/release/limoest/AirBridge?style=flat-square&color=007AFF)](https://github.com/limoest/AirBridge/releases/latest)
+&nbsp;
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+
+</div>
 
 ---
 
