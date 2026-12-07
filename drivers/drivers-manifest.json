@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "repo": "limoest/AirBridge",
-  "releaseTag": "v0.1.0",
+  "releaseTag": "v1.0",
   "drivers": [
     {
       "id": "qca-kiwi-v2-k6.1-android14-11",
@@ -18,7 +18,7 @@
         "manet"
       ],
       "archiveName": "airbridge-driver-kiwi_v2-k6.1-android14-11.tar.gz",
-      "downloadUrl": "https://github.com/limoest/AirBridge/releases/download/v0.1.0/airbridge-driver-kiwi_v2-k6.1-android14-11.tar.gz",
+      "downloadUrl": "https://raw.githubusercontent.com/limoest/AirBridge/main/drivers/packs/airbridge-driver-kiwi_v2-k6.1-android14-11.tar.gz",
       "sha256": "68b53c352d1387d24de952ac586065aeddcfcae540091f3a6e2dd2ed5ff7348f",
       "sizeBytes": 8742329
     }
