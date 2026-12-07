@@ -4,7 +4,7 @@
 
 # AirBridge
 
-安卓原生 **Apple AirDrop（隔空投送）** 跨生态互传工具。
+让你的安卓设备用上苹果 **隔空投送（AirDrop）**。
 
 [![Latest Release](https://img.shields.io/github/v/release/limoest/AirBridge?style=flat-square&color=007AFF)](https://github.com/limoest/AirBridge/releases/latest)
 &nbsp;
