@@ -1,0 +1,13 @@
+target/
+build/
+dist/
+android/app/src/main/assets/radio-ctl.sh
+android/app/src/main/assets/drivers-manifest.json
+*.jks
+*.keystore
+blobs/
+*.ko
+*.bin
+.DS_Store
+.idea/
+*.iml

@@ -1,0 +1,7 @@
+name = "airbridge-upload"
+main = "upload-worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+GITHUB_REPO = "limoest/AirBridge"
+REQUEST_TAG = "device-requests"

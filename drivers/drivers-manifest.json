@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "repo": "limoest/AirBridge",
+  "releaseTag": "v0.1.0",
+  "drivers": [
+    {
+      "id": "qca-kiwi-v2-k6.1-android14-11",
+      "displayName": "Qualcomm WCN7850 / kiwi_v2 (GKI 6.1 android14-11)",
+      "description": "High-speed AWDL multi-peer driver pack (VHT80 2SS MCS9 SGI, TX A-MPDU, 8-slot dynamic peers) for devices with Qualcomm kiwi_v2 WLAN on Linux 6.1 android14-11 GKI.",
+      "chipsetModule": "qca_cld3_kiwi_v2",
+      "kmiGlob": "6.1.*-android14-11-*",
+      "firmwarePath": "/vendor/firmware_mnt/image/kiwi/amss20.bin",
+      "stockKoPath": "/vendor_dlkm/lib/modules/qca_cld3_kiwi_v2.ko",
+      "exampleDevices": [
+        "houji",
+        "shennong",
+        "aurora",
+        "manet"
+      ],
+      "archiveName": "airbridge-driver-kiwi_v2-k6.1-android14-11.tar.gz",
+      "downloadUrl": "https://github.com/limoest/AirBridge/releases/download/v0.1.0/airbridge-driver-kiwi_v2-k6.1-android14-11.tar.gz",
+      "sha256": "68b53c352d1387d24de952ac586065aeddcfcae540091f3a6e2dd2ed5ff7348f",
+      "sizeBytes": 8742329
+    }
+  ]
+}

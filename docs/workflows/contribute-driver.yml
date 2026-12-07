@@ -1,0 +1,39 @@
+name: Contribute Driver Pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      driver_id:
+        description: "Driver pack ID (e.g. qca-kiwi-v2-k6.1-android14-11)"
+        required: true
+        type: string
+      chipset_module:
+        description: "Stock WLAN kernel module name (e.g. qca_cld3_kiwi_v2)"
+        required: true
+        type: string
+      kmi_glob:
+        description: "Kernel KMI glob pattern (e.g. 6.1.*-android14-11-*)"
+        required: true
+        type: string
+
+jobs:
+  validate-manifest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate drivers-manifest.json
+        run: |
+          python3 -c '
+          import json
+          data = json.load(open("drivers/drivers-manifest.json"))
+          assert data["schema"] == 1
+          assert isinstance(data["drivers"], list) and len(data["drivers"]) > 0
+          for d in data["drivers"]:
+            for k in ("id", "chipsetModule", "kmiGlob", "firmwarePath", "stockKoPath", "archiveName", "downloadUrl"):
+              assert k in d and d[k], f"missing {k}"
+          print("Manifest OK:", len(data["drivers"]), "entries")
+          '
+      - name: Shellcheck scripts
+        run: |
+          sh -n scripts/radio-ctl.sh
+          sh -n scripts/check-ko-crc.sh
