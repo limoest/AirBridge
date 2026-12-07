@@ -16,7 +16,7 @@
 
 ## 📱 环境要求
 
-- 📱 当前设备已被本项目适配（查看 [已适配机型列表](#已适配机型列表)，未适配机型可在 App 内申请）
+- 📱 当前设备已被本项目适配（查看 [已适配机型列表](#已适配机型列表)，未适配机型可在 App 内或 [Issues](https://github.com/limoest/AirBridge/issues) 申请）
 - 🔑 已 Root 的 Android 13+ 设备（KernelSU / APatch / Magisk）
 - 🍏 苹果端支持：**iOS / iPadOS 14+**、**macOS 11+**
 - 🧩 可选：LSPosed 勾选 `AirBridge` 增强系统分享面板
