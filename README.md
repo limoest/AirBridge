@@ -21,6 +21,7 @@
 ## 📱 环境要求
 
 - 🔑 已 Root 的 Android 13+ 设备（KernelSU / APatch / Magisk）
+- 🍏 苹果端支持：**iOS / iPadOS 14+**、**macOS 11+**（兼容最新系统，无需安装任何软件）
 - 📶 无线芯片与内核匹配 [drivers/drivers-manifest.json](drivers/drivers-manifest.json)（当前支持高通 `qca_cld3_kiwi_v2` + GKI `6.1.*-android14-11-*`）
 - 🔵 建议开启系统蓝牙并授予「附近设备」权限，以秒速唤醒 MacBook
 - 🧩 可选：在 LSPosed 中勾选 `AirBridge` 增强系统分享面板
