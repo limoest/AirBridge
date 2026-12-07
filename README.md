@@ -1,88 +1,55 @@
-# AirBridge
+# 🍎 AirBridge
 
-> Universal AOSP-native **Apple AirDrop** bridge for rooted Android devices — zero HyperOS / `MIShare` dependency, single lightweight APK, on-demand hardware driver packs via GitHub Releases, and optional embedded LSPosed ShareSheet enhancement.
+> 安卓原生 **Apple AirDrop（隔空投送）** 跨生态互传工具 · 单 APK 全合一，免在苹果端装任何软件。
 
-[English](#features) | [中文说明](#功能特性)
-
----
-
-## 功能特性
-
-* **原生 iOS / macOS 隔空投送互通**：无需在 iPhone / iPad / Mac 上安装任何软件，直接相互发现、发送和接收照片、视频与任意文件（接收的图片与视频自动存入系统相册及 `Download/AirBridge`）。
-* **单 APK 全合一（All-in-One）**：只需安装一个轻量级 `AirBridge.apk`（无需额外刷入 KernelSU 模块 `.zip`）。同一个 APK 内包含：
-  * Material 风格主控界面
-  * 状态栏快捷开关磁贴（Quick Settings Tile）
-  * 系统级分享面板入口（`ACTION_SEND` / `ACTION_SEND_MULTIPLE`）
-  * 可选内置 LSPosed 模块（用于置顶系统分享入口）
-  * 通用 Rust AWDL + AirDrop 引擎（`airbridged`）
-* **按硬件与内核自动适配**：不写死机型白名单，启动时自动探测无线芯片模块（如 `qca_cld3_kiwi_v2`）与内核 KMI 分支（如 `6.1.*-android14-11-*`），按需从 GitHub Releases 下载并校验 SHA-256 与内核符号 CRC（支持国内镜像加速）。
-* **多机型社区贡献**：App 内置硬件诊断导出与「贡献驱动 / 申请适配」入口，配合仓库内的驱动打包脚本与 GitHub Actions 工作流，方便社区开发者安全扩展更多芯片与内核分支。
+[![Latest Release](https://img.shields.io/github/v/release/limoest/AirBridge?style=flat-square&color=007AFF)](https://github.com/limoest/AirBridge/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
 ---
 
-## 环境要求
+## ✨ 功能亮点
 
-1. **已 Root 的 Android 设备**（Android 13–17，已测试 Xiaomi 14 `houji` · Pixel OS Android 17 + KernelSU 3.3.0）。
-2. **硬件与内核匹配** [drivers/drivers-manifest.json](drivers/drivers-manifest.json) 中的驱动包（首发支持高通 `qca_cld3_kiwi_v2` + GKI `6.1.*-android14-11-*`）。
-3. **可选 LSPosed 增强**：在 LSPosed 管理器中勾选 `AirBridge 空桥`（默认作用域已预置系统分享面板 `com.android.intentresolver`）。
-
----
-
-## 架构概览
-
-```text
-+---------------------------------------------------------------+
-|  AirBridge.apk (dev.limoest.airbridge)                        |
-|  - MainActivity / ShareTargetActivity / AirBridgeTileService  |
-|  - AirBridgeService (Foreground + MediaStore Export + Notif)  |
-|  - DriverManager (Probe + GitHub Releases + CRC Verify)       |
-|  - ShareSheetHook (Embedded Optional LSPosed Module)          |
-+------------------------------+--------------------------------+
-                               | Root (su) + JSON IPC
-                               v
-+---------------------------------------------------------------+
-|  airbridged (Rust Daemon, bundled inside APK native libs)     |
-|  - owly-awdl (8-slot dynamic multi-peer, VHT80 2SS MCS9 SGI)  |
-|  - owly-airdrop (mDNS _airdrop._tcp + TLS /Discover /Ask /Up) |
-|  - TAP airbridge0 + IPv6 NDP Responder + sysfs Peer Sync      |
-+------------------------------+--------------------------------+
-                               | On-demand Driver Pack (.tar.gz)
-                               v
-+---------------------------------------------------------------+
-|  Hardware Driver Pack (GitHub Releases, SHA-256 + CRC Audited)|
-|  - qca_cld3_kiwi_v2-three-findings.ko / wonder.ko / bridge    |
-|  - EZIF radio firmware + wonder-init + radio-ctl.sh           |
-+---------------------------------------------------------------+
-```
+- 📡 **BLE 蓝牙唤醒 + AWDL 高速直连**：支持 Apple Continuity v3 蓝牙唤醒，秒扫附近 MacBook / iPhone / iPad
+- 🟢 **苹果风格交互体验**：圆形设备网格、点击即发、长按备注、离线设备自动剔除
+- 📲 **系统分享悬浮弹窗**：从相册、微信等应用直接分享，底部弹窗即选即发，不跳转主应用
+- 🗂️ **传输记录即点即开**：接收的照片/视频自动存入相册（`Pictures/AirBridge`、`Movies/AirBridge`），其它文件存入 `Download/AirBridge`，发送与接收记录均可点击直接打开
+- ⚡ **单 APK 全合一**：内置 Rust AWDL/AirDrop 引擎、快捷开关磁贴、首次引导与按需驱动下载（自动回退国内镜像）
+- 🛡️ **省心细节**：关闭隔空投送自动恢复 Wi-Fi、无操作 5 分钟自动关闭开关、内置「检查更新」一键静默升级
 
 ---
 
-## 本地构建
+## 📱 环境要求
+
+- 🔑 已 Root 的 Android 13+ 设备（KernelSU / APatch / Magisk）
+- 📶 无线芯片与内核匹配 [drivers/drivers-manifest.json](drivers/drivers-manifest.json)（当前支持高通 `qca_cld3_kiwi_v2` + GKI `6.1.*-android14-11-*`）
+- 🔵 建议开启系统蓝牙并授予「附近设备」权限，以秒速唤醒 MacBook
+- 🧩 可选：在 LSPosed 中勾选 `AirBridge` 增强系统分享面板
+
+---
+
+## 🚀 安装与使用
+
+1. 前往 [Releases](https://github.com/limoest/AirBridge/releases/latest) 下载安装 `AirBridge.apk`
+2. 打开 App，按引导授予 Root、通知与附近设备权限，并下载校验底层驱动包
+3. 开启隔空投送开关，将 iPhone / Mac 隔空投送设为 **「所有人」** 即可双向互传
+
+---
+
+## 🛠️ 本地构建
 
 ```bash
-# 1. 编译 Rust 原生守护进程 (aarch64-linux-android)
-bash scripts/build-native.sh
-
-# 2. 编译并签名单合一 APK (生成 dist/AirBridge.apk)
-bash scripts/build-apk.sh
-
-# 3. (可选) 打包驱动包并更新 drivers/drivers-manifest.json
-python3 scripts/package-driver-pack.py --blobs-dir /path/to/blobs
+bash scripts/build-native.sh   # 编译 Rust 原生守护进程
+bash scripts/build-apk.sh      # 打包并签名 dist/AirBridge.apk
 ```
 
 ---
 
-## 贡献新机型驱动
+## 🤝 申请适配新机型
 
-在 AirBridge App 中点击 **「导出硬件报告 / 贡献驱动」**，支持两种方式：
-
-1. **免登录一键上传**：通过 [worker/upload-worker.js](worker/upload-worker.js)（Cloudflare Worker，见 [worker/README.md](worker/README.md)）把设备探测包上传并自动创建带下载链接的 GitHub Issue，普通用户无需登录 GitHub 账号。
-2. **导出本地包并提交 Issue**：自动生成 `Download/AirBridge/airbridge-request-<device>.tar.gz`（含机型信息、内核配置与原厂无线 `.ko`）并复制报告，登录 GitHub 后直接拖入 Issue 提交即可。
-
-开发者也可使用 `scripts/check-ko-crc.sh` 与 `scripts/package-driver-pack.py` 生成 `.tar.gz` 驱动包并更新 `drivers/drivers-manifest.json` 提 PR。
+在 App 内点击 **关于 → 申请适配新机型**，导出硬件探测包并提交 Issue，即可协助扩展更多无线芯片与内核分支。
 
 ---
 
-## 开源许可
+## 📄 License
 
-AirBridge 自有代码采用 **MIT License**（见 [LICENSE](LICENSE)）；底层协议栈与驱动工具链许可详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+[MIT](LICENSE) · 第三方组件许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
