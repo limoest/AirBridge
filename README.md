@@ -1,4 +1,4 @@
-# AirBridge · 空桥
+# AirBridge
 
 > Universal AOSP-native **Apple AirDrop** bridge for rooted Android devices — zero HyperOS / `MIShare` dependency, single lightweight APK, on-demand hardware driver packs via GitHub Releases, and optional embedded LSPosed ShareSheet enhancement.
 

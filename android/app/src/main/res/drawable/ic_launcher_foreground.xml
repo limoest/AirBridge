@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- T1: Dark titanium bg + pure white rounded-cut official Apple.com top-half head + green leaf + Android body + chest swap arrows -->
+    <group
+        android:translateX="54"
+        android:translateY="54.5"
+        android:scaleX="0.1576"
+        android:scaleY="0.1576">
+        <group android:translateY="-76">
+
+            <!-- Official Apple.com Leaf (Vibrant Green #30D158) -->
+            <group
+                android:translateY="36"
+                android:scaleX="13.35"
+                android:scaleY="13.35">
+                <group
+                    android:translateX="-8"
+                    android:translateY="-25.4">
+                    <path
+                        android:fillColor="#FF30D158"
+                        android:pathData="M8.7166,17.0336a1.3865,1.3865 0,0 1,-0.2527 -0.024a1.6557,1.6557 0,0 1,-0.0361 -0.337a4.0341,4.0341 0,0 1,1.0228 -2.5148a4.1571,4.1571 0,0 1,2.7314 -1.4078a1.7815,1.7815 0,0 1,0.0361 0.373a4.1487,4.1487 0,0 1,-0.9867 2.587a3.6039,3.6039 0,0 1,-2.5148 1.3236z" />
+                </group>
+            </group>
+
+            <!-- Smoothly Rounded-Bottom Sliced Top Half of Official Apple.com Logo -->
+            <group>
+                <clip-path android:pathData="M-120,-220 L130,-220 L130,8 L86,8 A28,28 0,0 1,58 36 L-63,36 A28,28 0,0 1,-91 8 L-120,8 Z" />
+                <group
+                    android:translateY="36"
+                    android:scaleX="13.35"
+                    android:scaleY="13.35">
+                    <group
+                        android:translateX="-8"
+                        android:translateY="-25.4">
+                        <path
+                            android:fillColor="#FFF8FAFC"
+                            android:pathData="M15.5752,19.0792a4.2055,4.2055 0,0 0,-2.01 3.5376a4.0931,4.0931 0,0 0,2.4908 3.7542a9.7779,9.7779 0,0 1,-1.2755 2.6351c-0.7941,1.1431 -1.6244,2.2862 -2.8878,2.2862s-1.5883,-0.734 -3.0443,-0.734c-1.42,0 -1.9252,0.7581 -3.08,0.7581s-1.9611,-1.0589 -2.8876,-2.3584a11.3987,11.3987 0,0 1,-1.9373 -6.1487c0,-3.61 2.3464,-5.523 4.6566,-5.523c1.2274,0 2.25,0.8062 3.02,0.8062c0.734,0 1.8771,-0.8543 3.2729,-0.8543a4.3778,4.3778 0,0 1,3.6822 1.841z" />
+                    </group>
+                </group>
+            </group>
+
+            <!-- Android Eyes -->
+            <path
+                android:fillColor="#FF1B1E28"
+                android:pathData="M-39,-21.22a10.5,10.5 0,1 0,0 21a10.5,10.5 0,1 0,0 -21z" />
+            <path
+                android:fillColor="#FF1B1E28"
+                android:pathData="M34,-21.22a10.5,10.5 0,1 0,0 21a10.5,10.5 0,1 0,0 -21z" />
+
+            <!-- Official Google Android Body (Torso + Arms + Legs) -->
+            <path
+                android:fillColor="#FFF8FAFC"
+                android:pathData="M-69,50 L69,50 A22,22 0,0 1,91 72 L91,180 A22,22 0,0 1,69 202 L-69,202 A22,22 0,0 1,-91 180 L-91,72 A22,22 0,0 1,-69 50 Z" />
+            <path
+                android:fillColor="#FFF8FAFC"
+                android:pathData="M-122,50 A21,21 0,0 1,-101 71 L-101,153 A21,21 0,0 1,-143 153 L-143,71 A21,21 0,0 1,-122 50 Z" />
+            <path
+                android:fillColor="#FFF8FAFC"
+                android:pathData="M122,50 A21,21 0,0 1,143 71 L143,153 A21,21 0,0 1,101 153 L101,71 A21,21 0,0 1,122 50 Z" />
+            <path
+                android:fillColor="#FFF8FAFC"
+                android:pathData="M-42,182 A22,22 0,0 1,-20 204 L-20,250 A22,22 0,0 1,-64 250 L-64,204 A22,22 0,0 1,-42 182 Z" />
+            <path
+                android:fillColor="#FFF8FAFC"
+                android:pathData="M42,182 A22,22 0,0 1,64 204 L64,250 A22,22 0,0 1,20 250 L20,204 A22,22 0,0 1,42 182 Z" />
+
+            <!-- Chest Minimalist Two-Way Transfer Arrows (⇄) -->
+            <path
+                android:fillColor="#00000000"
+                android:strokeColor="#FF171A23"
+                android:strokeWidth="15"
+                android:strokeLineCap="round"
+                android:strokeLineJoin="round"
+                android:pathData="M-36,108 L34,108 L18,92" />
+            <path
+                android:fillColor="#00000000"
+                android:strokeColor="#FF171A23"
+                android:strokeWidth="15"
+                android:strokeLineCap="round"
+                android:strokeLineJoin="round"
+                android:pathData="M36,140 L-34,140 L-18,156" />
+
+        </group>
+    </group>
+</vector>

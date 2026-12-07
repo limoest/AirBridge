@@ -31,6 +31,53 @@ pub fn internet_checksum(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, payload: &[u8]
     !(sum as u16)
 }
 
+/// Build an `_airdrop._tcp.local.` mDNS PTR query over IPv6 UDP (`ff02::fb:5353`).
+/// When `dst_mac` is a peer's unicast MAC and `unicast_response` is true, Apple
+/// `mDNSResponder` receives it in the shared AWDL slot and replies promptly.
+pub fn build_airdrop_mdns_ptr_query(
+    src_mac: MacAddr,
+    dst_mac: MacAddr,
+    unicast_response: bool,
+) -> Ipv6Packet {
+    const QNAME: &[u8] = b"\x08_airdrop\x04_tcp\x05local\x00";
+    let dst_ip = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
+    let src_ip = src_mac.link_local();
+
+    let mut dns = Vec::with_capacity(12 + QNAME.len() + 4);
+    dns.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    dns.extend_from_slice(QNAME);
+    dns.extend_from_slice(&[0x00, 0x0c]); // PTR
+    dns.extend_from_slice(if unicast_response { &[0x80, 0x01] } else { &[0x00, 0x01] });
+
+    let udp_len = (8 + dns.len()) as u16;
+    let mut udp = Vec::with_capacity(usize::from(udp_len));
+    udp.extend_from_slice(&MDNS_PORT.to_be_bytes());
+    udp.extend_from_slice(&MDNS_PORT.to_be_bytes());
+    udp.extend_from_slice(&udp_len.to_be_bytes());
+    udp.extend_from_slice(&[0, 0]);
+    udp.extend_from_slice(&dns);
+    let mut csum = internet_checksum(src_ip, dst_ip, NEXT_UDP, &udp);
+    if csum == 0 {
+        csum = 0xffff;
+    }
+    udp[6..8].copy_from_slice(&csum.to_be_bytes());
+
+    let mut data = Vec::with_capacity(HDR_LEN + udp.len());
+    data.extend_from_slice(&[0x60, 0, 0, 0]);
+    data.extend_from_slice(&udp_len.to_be_bytes());
+    data.push(NEXT_UDP);
+    data.push(255);
+    data.extend_from_slice(&src_ip.octets());
+    data.extend_from_slice(&dst_ip.octets());
+    data.extend_from_slice(&udp);
+
+    Ipv6Packet {
+        dst: dst_mac,
+        src: src_mac,
+        data,
+    }
+}
+
 /// Synthesize an ICMPv6 Neighbor Advertisement for an OS Neighbor Solicitation
 /// targeting an AWDL peer's modified EUI-64 link-local address.
 pub fn answer_neighbor_solicitation(src_mac: MacAddr, data: &[u8], own_mac: MacAddr) -> Option<Vec<u8>> {

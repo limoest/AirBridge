@@ -33,6 +33,7 @@ public class AirBridgeService extends Service {
     public static final String ACTION_STOP = "dev.limoest.airbridge.ACTION_STOP";
     public static final String ACTION_ACCEPT = "dev.limoest.airbridge.ACTION_ACCEPT";
     public static final String ACTION_DECLINE = "dev.limoest.airbridge.ACTION_DECLINE";
+    public static final String ACTION_REFRESH_BLE = "dev.limoest.airbridge.ACTION_REFRESH_BLE";
     public static final String BROADCAST_STATE = "dev.limoest.airbridge.STATE_UPDATE";
     public static final String EXTRA_DRIVER_ID = "driver_id";
     public static final String EXTRA_DEVICE_NAME = "device_name";
@@ -40,16 +41,26 @@ public class AirBridgeService extends Service {
 
     private static final String CH_SERVICE = "airbridge_service";
     private static final String CH_INCOMING = "airbridge_incoming";
+    private static final String CH_TRANSFER = "airbridge_transfer";
+    private static final String CH_DONE = "airbridge_done";
     private static final int NOTIF_SERVICE_ID = 1001;
     private static final int NOTIF_ASK_ID = 1002;
+    private static final int NOTIF_TRANSFER_ID = 1003;
+    private static final int NOTIF_DONE_BASE_ID = 1100;
+
+    private static final long IDLE_TIMEOUT_MS = 5 * 60 * 1000L;
 
     private static volatile boolean running = false;
     private static volatile String lastStatusJson = "";
+    private static volatile long lastActivityMs = 0L;
 
     private final ExecutorService ioExec = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final BleWakeAdvertiser bleWake = new BleWakeAdvertiser();
     private final Set<String> exportedPaths = new HashSet<>();
     private long lastPromptedAskId = -1;
+    private String lastRecordedTransferId = "";
+    private int doneSeq = 0;
 
     public static boolean isRunning() {
         return running;
@@ -59,17 +70,35 @@ public class AirBridgeService extends Service {
         return lastStatusJson;
     }
 
-    public static void writeCommand(Context ctx, JSONObject cmd) {
+    public static boolean writeCommand(Context ctx, JSONObject cmd) {
+        lastActivityMs = System.currentTimeMillis();
         try {
             File dir = new File(ctx.getFilesDir(), "commands");
             dir.mkdirs();
-            File tmp = new File(dir, "cmd-" + System.nanoTime() + ".tmp");
-            File dst = new File(dir, "cmd-" + System.nanoTime() + ".json");
+            long ts = System.nanoTime();
+            File tmp = new File(dir, "cmd-" + ts + ".tmp");
+            File dst = new File(dir, "cmd-" + ts + ".json");
             try (FileOutputStream fos = new FileOutputStream(tmp)) {
                 fos.write(cmd.toString().getBytes(StandardCharsets.UTF_8));
             }
-            tmp.renameTo(dst);
-        } catch (Exception ignored) {
+            return tmp.renameTo(dst);
+        } catch (Exception e) {
+            // Fallback via Root if directory permissions were altered
+            try {
+                int uid = ctx.getApplicationInfo().uid;
+                String dirPath = new File(ctx.getFilesDir(), "commands").getAbsolutePath();
+                RootShell.runSu("mkdir -p '" + dirPath + "' && chown -R " + uid + ":" + uid + " '" + dirPath + "' && chmod 700 '" + dirPath + "'");
+                File dir = new File(ctx.getFilesDir(), "commands");
+                long ts = System.nanoTime();
+                File tmp = new File(dir, "cmd-" + ts + ".tmp");
+                File dst = new File(dir, "cmd-" + ts + ".json");
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                    fos.write(cmd.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                return tmp.renameTo(dst);
+            } catch (Exception ignored) {
+                return false;
+            }
         }
     }
 
@@ -85,6 +114,11 @@ public class AirBridgeService extends Service {
         if (ACTION_STOP.equals(action)) {
             stopRadioAndSelf();
             return START_NOT_STICKY;
+        }
+        if (ACTION_REFRESH_BLE.equals(action)) {
+            lastActivityMs = System.currentTimeMillis();
+            if (running) bleWake.pulseRefresh(this);
+            return START_STICKY;
         }
         if (ACTION_ACCEPT.equals(action) || ACTION_DECLINE.equals(action)) {
             long askId = intent.getLongExtra(EXTRA_ASK_ID, -1);
@@ -103,9 +137,17 @@ public class AirBridgeService extends Service {
         }
 
         final String driverId = intent != null ? intent.getStringExtra(EXTRA_DRIVER_ID) : "qca-kiwi-v2-k6.1-android14-11";
-        final String devName = intent != null ? intent.getStringExtra(EXTRA_DEVICE_NAME) : android.os.Build.MODEL;
-        startForeground(NOTIF_SERVICE_ID, buildServiceNotif("正在开启隔空投送 (AirBridge)..."));
+        final String rawName = intent != null ? intent.getStringExtra(EXTRA_DEVICE_NAME) : null;
+        final String devName = (rawName != null && !rawName.trim().isEmpty())
+                ? rawName
+                : DesignSystem.defaultDeviceName(this);
+        new File(getFilesDir(), "commands").mkdirs();
+        new File(getFilesDir(), "received").mkdirs();
+        new File(getFilesDir(), "outbox").mkdirs();
+        startForeground(NOTIF_SERVICE_ID, buildServiceNotif("正在开启隔空投送..."));
         running = true;
+        lastActivityMs = System.currentTimeMillis();
+        bleWake.start(this);
         AirBridgeTileService.requestRefresh(this);
 
         ioExec.execute(() -> {
@@ -121,13 +163,14 @@ public class AirBridgeService extends Service {
             RootShell.Result res = RootShell.runSu(cmd);
             if (!res.ok()) {
                 running = false;
+                bleWake.stop();
                 broadcastError(res.out);
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf();
                 AirBridgeTileService.requestRefresh(this);
                 return;
             }
-            updateServiceNotif("空桥已开启 · 等待隔空投送");
+            updateServiceNotif("隔空投送已开启 · 对所有人可见");
             handler.post(pollTask);
         });
         return START_STICKY;
@@ -138,6 +181,13 @@ public class AirBridgeService extends Service {
         public void run() {
             if (!running) return;
             readAndHandleStatus();
+            if (running && lastActivityMs > 0
+                    && getSharedPreferences("airbridge_prefs", MODE_PRIVATE).getBoolean("auto_stop_idle", true)
+                    && System.currentTimeMillis() - lastActivityMs >= IDLE_TIMEOUT_MS) {
+                lastActivityMs = 0L;
+                stopRadioAndSelf();
+                return;
+            }
             handler.postDelayed(this, 350);
         }
     };
@@ -155,6 +205,7 @@ public class AirBridgeService extends Service {
             JSONObject st = new JSONObject(lastStatusJson);
             JSONObject req = st.optJSONObject("pendingRequest");
             if (req != null) {
+                lastActivityMs = System.currentTimeMillis();
                 long askId = req.optLong("id", -1);
                 if (askId >= 0 && askId != lastPromptedAskId) {
                     lastPromptedAskId = askId;
@@ -176,6 +227,34 @@ public class AirBridgeService extends Service {
                     String p = received.optString(i);
                     if (!p.isEmpty() && exportedPaths.add(p)) {
                         ioExec.execute(() -> exportReceivedItem(new File(p)));
+                    }
+                }
+            }
+
+            JSONObject tr = st.optJSONObject("transfer");
+            if (tr != null) {
+                String tid = tr.optString("id", "");
+                boolean active = tr.optBoolean("active", false);
+                String dir = tr.optString("direction", "recv");
+                String peerName = tr.optString("peerName", "Apple 设备");
+                String label = tr.optString("label", "文件");
+                long bytes = tr.optLong("bytes", 0);
+                long total = Math.max(1, tr.optLong("total", 1));
+                double speed = tr.optDouble("speedMbps", 0.0);
+                if (active) {
+                    lastActivityMs = System.currentTimeMillis();
+                    int pct = (int) Math.min(100, (bytes * 100) / total);
+                    showProgressNotification(dir, peerName, label, pct, speed);
+                } else if (!tr.isNull("ok")) {
+                    cancelProgressNotification();
+                    if (!tid.isEmpty() && !tid.equals(lastRecordedTransferId)) {
+                        lastRecordedTransferId = tid;
+                        boolean ok = tr.optBoolean("ok", false);
+                        String err = tr.optString("error", "");
+                        TransferHistory.add(this, dir, peerName, label, bytes, speed, ok, err);
+                        if (ok) {
+                            showDoneNotification(dir, peerName, label, bytes);
+                        }
                     }
                 }
             }
@@ -213,6 +292,7 @@ public class AirBridgeService extends Service {
                          OutputStream out = getContentResolver().openOutputStream(uri)) {
                         copyStream(in, out);
                     }
+                    TransferHistory.attachUri(this, name, uri.toString(), mime);
                     src.delete();
                     return;
                 }
@@ -227,6 +307,22 @@ public class AirBridgeService extends Service {
                          OutputStream out = getContentResolver().openOutputStream(uri)) {
                         copyStream(in, out);
                     }
+                    TransferHistory.attachUri(this, name, uri.toString(), mime);
+                    src.delete();
+                    return;
+                }
+            } else {
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+                cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/AirBridge");
+                Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri != null) {
+                    try (InputStream in = new FileInputStream(src);
+                         OutputStream out = getContentResolver().openOutputStream(uri)) {
+                        copyStream(in, out);
+                    }
+                    TransferHistory.attachUri(this, name, uri.toString(), mime);
                     src.delete();
                     return;
                 }
@@ -260,11 +356,17 @@ public class AirBridgeService extends Service {
         if (lower.endsWith(".gif")) return "image/gif";
         if (lower.endsWith(".mp4")) return "video/mp4";
         if (lower.endsWith(".mov")) return "video/quicktime";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".log")) return "text/plain";
+        if (lower.endsWith(".zip")) return "application/zip";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".m4a")) return "audio/mp4";
         return "application/octet-stream";
     }
 
     private void stopRadioAndSelf() {
         running = false;
+        bleWake.stop();
         handler.removeCallbacks(pollTask);
         AirBridgeTileService.requestRefresh(this);
         ioExec.execute(() -> {
@@ -290,10 +392,60 @@ public class AirBridgeService extends Service {
     private void ensureChannels() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm == null) return;
-        NotificationChannel svc = new NotificationChannel(CH_SERVICE, "空桥后台服务", NotificationManager.IMPORTANCE_LOW);
+        NotificationChannel svc = new NotificationChannel(CH_SERVICE, "AirBridge 后台服务", NotificationManager.IMPORTANCE_LOW);
         NotificationChannel inc = new NotificationChannel(CH_INCOMING, "隔空投送接收请求", NotificationManager.IMPORTANCE_HIGH);
+        NotificationChannel tr = new NotificationChannel(CH_TRANSFER, "隔空投送传输进度", NotificationManager.IMPORTANCE_LOW);
+        NotificationChannel done = new NotificationChannel(CH_DONE, "隔空投送完成通知", NotificationManager.IMPORTANCE_HIGH);
         nm.createNotificationChannel(svc);
         nm.createNotificationChannel(inc);
+        nm.createNotificationChannel(tr);
+        nm.createNotificationChannel(done);
+    }
+
+    private void showProgressNotification(String dir, String peer, String label, int pct, double speedMbps) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        String verb = "send".equals(dir) ? "正在发送到 " : "正在从 ";
+        String title = verb + peer + ("send".equals(dir) ? "" : " 接收");
+        String text = String.format("%s · %d%% (%.2f MB/s)", label, pct, speedMbps);
+        PendingIntent openPi = PendingIntent.getActivity(this, 20,
+                new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new Notification.Builder(this, CH_TRANSFER)
+                .setSmallIcon(R.drawable.ic_airbridge)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setProgress(100, pct, false)
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setContentIntent(openPi)
+                .build();
+        nm.notify(NOTIF_TRANSFER_ID, n);
+    }
+
+    private void cancelProgressNotification() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.cancel(NOTIF_TRANSFER_ID);
+    }
+
+    private void showDoneNotification(String dir, String peer, String label, long bytes) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        String title = "send".equals(dir) ? "已发送到 " + peer : "已从 " + peer + " 接收";
+        String sizeStr = bytes >= 1_000_000
+                ? String.format("%.2f MB", bytes / 1e6)
+                : String.format("%.1f KB", bytes / 1e3);
+        String text = label + (bytes > 0 ? " (" + sizeStr + ")" : "");
+        PendingIntent openPi = PendingIntent.getActivity(this, 21,
+                new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new Notification.Builder(this, CH_DONE)
+                .setSmallIcon(R.drawable.ic_airbridge)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setContentIntent(openPi)
+                .setAutoCancel(true)
+                .build();
+        doneSeq = (doneSeq + 1) % 20;
+        nm.notify(NOTIF_DONE_BASE_ID + doneSeq, n);
     }
 
     private Notification buildServiceNotif(String text) {
@@ -303,7 +455,7 @@ public class AirBridgeService extends Service {
         PendingIntent stopPi = PendingIntent.getBroadcast(this, 1, stop, PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CH_SERVICE)
                 .setSmallIcon(R.drawable.ic_airbridge)
-                .setContentTitle("AirBridge 空桥")
+                .setContentTitle("AirBridge")
                 .setContentText(text)
                 .setContentIntent(pi)
                 .addAction(new Notification.Action.Builder(null, "关闭并恢复 Wi-Fi", stopPi).build())
@@ -347,6 +499,7 @@ public class AirBridgeService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        bleWake.stop();
         handler.removeCallbacks(pollTask);
         ioExec.shutdownNow();
         super.onDestroy();

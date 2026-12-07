@@ -21,8 +21,13 @@ public final class DriverManager {
     public static final String REPO_SLUG = "limoest/AirBridge";
     public static final String MANIFEST_RAW_URL =
             "https://raw.githubusercontent.com/" + REPO_SLUG + "/main/drivers/drivers-manifest.json";
-    public static final String MIRROR_PREFIX = "https://ghfast.top/";
     public static final String DEFAULT_UPLOAD_ENDPOINT = "https://airbridge-upload.limovo.workers.dev";
+    private static final String[] CHINA_MIRRORS = new String[] {
+        "https://gh-proxy.org/",
+        "https://gh-proxy.com/",
+        "https://ghfast.top/",
+        "https://airbridge-upload.limovo.workers.dev/dl?url="
+    };
 
     public static final class ProbeInfo {
         public String device = "unknown";
@@ -35,6 +40,7 @@ public final class DriverManager {
         public String rootProvider = "none";
         public String radioState = "STOPPED";
         public boolean rootOk = false;
+        public boolean lspHookLogged = false;
     }
 
     public static final class DriverEntry {
@@ -63,20 +69,29 @@ public final class DriverManager {
         }
         info.rootOk = true;
         RootShell.stageCoreScripts(ctx);
-        RootShell.Result r = RootShell.runSu("sh '" + RootShell.RADIO_CTL + "' probe");
+        RootShell.Result r = RootShell.runSu(
+                "sh '" + RootShell.RADIO_CTL + "' probe; "
+                        + "grep -q 'AirBridge: hooked' /data/adb/lspd/log/modules_*.log 2>/dev/null && echo '__LSP_ACTIVE__=1' || echo '__LSP_ACTIVE__=0'");
         if (r.ok()) {
-            try {
-                JSONObject o = new JSONObject(r.out.trim());
-                info.device = o.optString("device", info.device);
-                info.model = o.optString("model", info.model);
-                info.sdk = o.optInt("sdk", info.sdk);
-                info.kernel = o.optString("kernel", info.kernel);
-                info.chipsetModule = o.optString("chipsetModule", "unknown");
-                info.firmwareExists = o.optBoolean("firmwareExists", false);
-                info.stockKoExists = o.optBoolean("stockKoExists", false);
-                info.rootProvider = o.optString("rootProvider", "Root");
-                info.radioState = o.optString("radioState", "STOPPED");
-            } catch (Exception ignored) {
+            for (String line : r.out.split("\n")) {
+                line = line.trim();
+                if (line.startsWith("{")) {
+                    try {
+                        JSONObject o = new JSONObject(line);
+                        info.device = o.optString("device", info.device);
+                        info.model = o.optString("model", info.model);
+                        info.sdk = o.optInt("sdk", info.sdk);
+                        info.kernel = o.optString("kernel", info.kernel);
+                        info.chipsetModule = o.optString("chipsetModule", "unknown");
+                        info.firmwareExists = o.optBoolean("firmwareExists", false);
+                        info.stockKoExists = o.optBoolean("stockKoExists", false);
+                        info.rootProvider = o.optString("rootProvider", "Root");
+                        info.radioState = o.optString("radioState", "STOPPED");
+                    } catch (Exception ignored) {
+                    }
+                } else if ("__LSP_ACTIVE__=1".equals(line)) {
+                    info.lspHookLogged = true;
+                }
             }
         }
         return info;
@@ -96,25 +111,57 @@ public final class DriverManager {
         return text.matches(regex.toString());
     }
 
-    public static List<DriverEntry> loadManifest(Context ctx, boolean useMirror) {
+    public static List<DriverEntry> loadLocalManifest(Context ctx) {
         String jsonStr = null;
-        try {
-            String url = applyMirror(MANIFEST_RAW_URL, useMirror);
-            jsonStr = fetchText(url);
-        } catch (Exception ignored) {
-        }
-        if (jsonStr == null || jsonStr.isEmpty()) {
-            try (InputStream in = ctx.getAssets().open("drivers-manifest.json")) {
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = in.read(buf)) > 0) baos.write(buf, 0, n);
-                jsonStr = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+        File cache = new File(ctx.getFilesDir(), "manifest-cache.json");
+        if (cache.exists()) {
+            try (InputStream in = new FileInputStream(cache)) {
+                jsonStr = readAllUtf8(in);
             } catch (Exception ignored) {
             }
         }
+        if (jsonStr == null || !jsonStr.trim().startsWith("{")) {
+            try (InputStream in = ctx.getAssets().open("drivers-manifest.json")) {
+                jsonStr = readAllUtf8(in);
+            } catch (Exception ignored) {
+            }
+        }
+        return parseManifest(jsonStr);
+    }
+
+    public static List<DriverEntry> loadManifest(Context ctx, boolean useMirror) {
+        String jsonStr = null;
+        for (String url : candidateUrls(MANIFEST_RAW_URL, useMirror)) {
+            try {
+                String res = fetchText(url);
+                if (res != null && res.trim().startsWith("{")) {
+                    jsonStr = res;
+                    try (FileOutputStream fos = new FileOutputStream(new File(ctx.getFilesDir(), "manifest-cache.json"))) {
+                        fos.write(res.getBytes(StandardCharsets.UTF_8));
+                    } catch (Exception ignored) {
+                    }
+                    break;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (jsonStr == null || jsonStr.isEmpty()) {
+            return loadLocalManifest(ctx);
+        }
+        return parseManifest(jsonStr);
+    }
+
+    private static String readAllUtf8(InputStream in) throws Exception {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) > 0) baos.write(buf, 0, n);
+        return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    private static List<DriverEntry> parseManifest(String jsonStr) {
         List<DriverEntry> list = new ArrayList<>();
-        if (jsonStr == null) return list;
+        if (jsonStr == null || jsonStr.isEmpty()) return list;
         try {
             JSONObject root = new JSONObject(jsonStr);
             JSONArray arr = root.optJSONArray("drivers");
@@ -166,24 +213,38 @@ public final class DriverManager {
             deleteRecursive(stageDir);
             stageDir.mkdirs();
 
-            String url = applyMirror(entry.downloadUrl, useMirror);
-            listener.onProgress("正在从 GitHub 下载驱动包...");
-            downloadFile(url, tmpGz, listener);
+            String[] candidates = candidateUrls(entry.downloadUrl, useMirror);
+            Exception lastErr = null;
+            boolean downloaded = false;
+            for (int i = 0; i < candidates.length; i++) {
+                try {
+                    listener.onProgress("正在下载驱动包 (线路 " + (i + 1) + "/" + candidates.length + ")...");
+                    downloadFile(candidates[i], tmpGz, listener);
+                    downloaded = true;
+                    break;
+                } catch (Exception e) {
+                    lastErr = e;
+                    tmpGz.delete();
+                }
+            }
+            if (!downloaded) {
+                return new RootShell.Result(-1, "所有下载线路均失败: " + (lastErr != null ? lastErr.getMessage() : "网络错误"));
+            }
 
             if (entry.sha256 != null && !entry.sha256.isEmpty()) {
-                listener.onProgress("正在校验 SHA-256...");
+                listener.onProgress("正在校验 SHA-256... 90%");
                 String actual = sha256(tmpGz);
                 if (!actual.equalsIgnoreCase(entry.sha256)) {
                     return new RootShell.Result(-1, "SHA-256 校验失败: " + actual);
                 }
             }
 
-            listener.onProgress("正在解压驱动包...");
+            listener.onProgress("正在解压驱动包... 93%");
             extractTarGz(tmpGz, stageDir);
             tmpGz.delete();
 
             String targetDir = driverInstallDir(entry.id);
-            listener.onProgress("正在部署并校验内核符号 CRC...");
+            listener.onProgress("正在部署并校验内核符号 CRC... 96%");
             RootShell.Result stage = RootShell.runSu(
                     "rm -rf '" + targetDir + "' && mkdir -p '" + targetDir + "' && cp -a '"
                             + stageDir.getAbsolutePath() + "'/* '" + targetDir + "/' && chmod 755 '"
@@ -210,29 +271,65 @@ public final class DriverManager {
                 + "- **LSPosed 增强**: `" + (lspActive ? "已激活" : "未启用") + "`\n";
     }
 
+    public static String buildIssueUrl(ProbeInfo p, boolean lspActive) {
+        try {
+            String title = "[适配申请] " + p.model + " (" + p.device + ") - " + p.chipsetModule;
+            String body = buildDiagnosticsReport(p, lspActive)
+                    + "\n> 请将手机 `Download/AirBridge/` 目录下的 `airbridge-request-" + p.device + ".tar.gz` 拖入此处附件后提交。\n";
+            return "https://github.com/" + REPO_SLUG + "/issues/new?title="
+                    + java.net.URLEncoder.encode(title, "UTF-8")
+                    + "&body="
+                    + java.net.URLEncoder.encode(body, "UTF-8");
+        } catch (Exception e) {
+            return "https://github.com/" + REPO_SLUG + "/issues/new";
+        }
+    }
+
     public static RootShell.Result exportProbeArchive(Context ctx, ProbeInfo p, String outPath) {
         RootShell.stageCoreScripts(ctx);
         return RootShell.runSu("sh '" + RootShell.RADIO_CTL + "' export-probe '" + outPath + "'");
     }
 
     public static String uploadProbeArchive(String endpoint, File archive, ProbeInfo p) throws Exception {
+        return uploadProbeArchive(endpoint, archive, p, null);
+    }
+
+    public static String uploadProbeArchive(
+            String endpoint, File archive, ProbeInfo p, ProgressListener listener) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(endpoint).openConnection();
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(60000);
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(45000);
         conn.setRequestProperty("Content-Type", "application/gzip");
         conn.setRequestProperty("X-AirBridge-Device", p.device);
         conn.setRequestProperty("X-AirBridge-Model", p.model);
         conn.setRequestProperty("X-AirBridge-Kernel", p.kernel);
         conn.setRequestProperty("X-AirBridge-Chipset", p.chipsetModule);
+        long total = Math.max(1L, archive.length());
         conn.setFixedLengthStreamingMode(archive.length());
+        if (listener != null) {
+            listener.onProgress(String.format("打包完成 (%.1f MB)，正在连接上传服务器...", total / 1e6));
+        }
         try (InputStream in = new BufferedInputStream(new FileInputStream(archive));
              java.io.OutputStream out = conn.getOutputStream()) {
             byte[] buf = new byte[16384];
             int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            long sent = 0;
+            long lastEmit = 0;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                sent += n;
+                long now = System.currentTimeMillis();
+                if (listener != null && (sent >= total || now - lastEmit > 120)) {
+                    lastEmit = now;
+                    int pct = (int) Math.min(100, (sent * 100) / total);
+                    listener.onProgress(String.format("正在上传探测包 %d%% (%.1f / %.1f MB)",
+                            pct, sent / 1e6, total / 1e6));
+                }
+            }
         }
+        if (listener != null) listener.onProgress("上传完成，正在创建适配 Issue...");
         int code = conn.getResponseCode();
         InputStream respStream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -246,18 +343,27 @@ public final class DriverManager {
         return resp;
     }
 
-    private static String applyMirror(String rawUrl, boolean useMirror) {
-        if (!useMirror) return rawUrl;
-        if (rawUrl.startsWith("https://github.com/") || rawUrl.startsWith("https://raw.githubusercontent.com/")) {
-            return MIRROR_PREFIX + rawUrl;
+    private static String[] candidateUrls(String rawUrl, boolean useMirror) {
+        List<String> urls = new ArrayList<>();
+        urls.add(rawUrl);
+        for (String prefix : CHINA_MIRRORS) {
+            if (prefix.contains("/dl?url=")) {
+                try {
+                    urls.add(prefix + java.net.URLEncoder.encode(rawUrl, "UTF-8"));
+                } catch (Exception ignored) {
+                }
+            } else {
+                urls.add(prefix + rawUrl);
+            }
         }
-        return rawUrl;
+        return urls.toArray(new String[0]);
     }
 
     private static String fetchText(String urlStr) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setConnectTimeout(8000);
-        conn.setReadTimeout(12000);
+        conn.setConnectTimeout(2500);
+        conn.setReadTimeout(3500);
+        conn.setRequestProperty("User-Agent", "AirBridge/0.1");
         conn.setInstanceFollowRedirects(true);
         if (conn.getResponseCode() >= 400) return null;
         try (InputStream in = conn.getInputStream()) {
@@ -271,8 +377,9 @@ public final class DriverManager {
 
     private static void downloadFile(String urlStr, File dst, ProgressListener listener) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(30000);
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(25000);
+        conn.setRequestProperty("User-Agent", "AirBridge/0.1");
         conn.setInstanceFollowRedirects(true);
         int code = conn.getResponseCode();
         if (code >= 400) throw new Exception("HTTP " + code);
@@ -397,6 +504,131 @@ public final class DriverManager {
             if (b >= '0' && b <= '7') val = (val << 3) + (b - '0');
         }
         return val;
+    }
+
+    public static final class AppRelease {
+        public String tag = "";
+        public String version = "";
+        public String notes = "";
+        public String apkUrl = "";
+        public String htmlUrl = "https://github.com/" + REPO_SLUG + "/releases";
+        public boolean hasUpdate = false;
+    }
+
+    public static String currentVersionName(Context ctx) {
+        try {
+            String v = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionName;
+            if (v != null && !v.trim().isEmpty()) return v.trim();
+        } catch (Exception ignored) {
+        }
+        return "0.1.0";
+    }
+
+    public static int compareVersions(String a, String b) {
+        String sa = a == null ? "" : a.trim().replaceFirst("^[vV]", "");
+        String sb = b == null ? "" : b.trim().replaceFirst("^[vV]", "");
+        String[] pa = sa.split("[^0-9]+");
+        String[] pb = sb.split("[^0-9]+");
+        int n = Math.max(pa.length, pb.length);
+        for (int i = 0; i < n; i++) {
+            int va = (i < pa.length && !pa[i].isEmpty()) ? Integer.parseInt(pa[i]) : 0;
+            int vb = (i < pb.length && !pb[i].isEmpty()) ? Integer.parseInt(pb[i]) : 0;
+            if (va != vb) return Integer.compare(va, vb);
+        }
+        return 0;
+    }
+
+    public static AppRelease checkAppUpdate(Context ctx) throws Exception {
+        String apiUrl = "https://api.github.com/repos/" + REPO_SLUG + "/releases/latest";
+        String[] urls = new String[] {
+            apiUrl,
+            "https://gh-proxy.org/" + apiUrl,
+            "https://gh-proxy.com/" + apiUrl
+        };
+        String body = null;
+        Exception lastErr = null;
+        for (String u : urls) {
+            try {
+                String res = fetchText(u);
+                if (res != null && res.trim().startsWith("{")) {
+                    body = res;
+                    break;
+                }
+            } catch (Exception e) {
+                lastErr = e;
+            }
+        }
+        if (body == null) {
+            throw (lastErr != null ? lastErr : new Exception("无法连接到更新服务器"));
+        }
+        JSONObject o = new JSONObject(body);
+        AppRelease rel = new AppRelease();
+        rel.tag = o.optString("tag_name", "").trim();
+        rel.version = rel.tag.replaceFirst("^[vV]", "");
+        rel.notes = o.optString("body", "").trim();
+        rel.htmlUrl = o.optString("html_url", rel.htmlUrl);
+        JSONArray assets = o.optJSONArray("assets");
+        if (assets != null) {
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject a = assets.getJSONObject(i);
+                String name = a.optString("name", "").toLowerCase();
+                if (name.endsWith(".apk")) {
+                    rel.apkUrl = a.optString("browser_download_url", "");
+                    break;
+                }
+            }
+        }
+        rel.hasUpdate = !rel.version.isEmpty() && compareVersions(rel.version, currentVersionName(ctx)) > 0;
+        return rel;
+    }
+
+    public static RootShell.Result downloadAndInstallApp(
+            Context ctx, String apkUrl, ProgressListener listener) {
+        try {
+            File tmpApk = new File(ctx.getCacheDir(), "airbridge-update.apk");
+            if (tmpApk.exists()) tmpApk.delete();
+            String[] candidates = candidateUrls(apkUrl, true);
+            Exception lastErr = null;
+            boolean ok = false;
+            for (int i = 0; i < candidates.length; i++) {
+                try {
+                    if (listener != null) {
+                        listener.onProgress("正在连接下载线路 (" + (i + 1) + "/" + candidates.length + ")...");
+                    }
+                    downloadFile(candidates[i], tmpApk, msg -> {
+                        if (listener != null) listener.onProgress(msg.replace("驱动包", "安装包"));
+                    });
+                    ok = true;
+                    break;
+                } catch (Exception e) {
+                    lastErr = e;
+                    tmpApk.delete();
+                }
+            }
+            if (!ok || !tmpApk.exists() || tmpApk.length() < 100_000L) {
+                return new RootShell.Result(-1, "下载安装包失败：" + (lastErr != null ? lastErr.getMessage() : "文件不完整"));
+            }
+            // Verify APK ZIP magic header (PK\x03\x04)
+            byte[] magic = new byte[4];
+            try (InputStream in = new FileInputStream(tmpApk)) {
+                if (in.read(magic) != 4 || magic[0] != 0x50 || magic[1] != 0x4B) {
+                    tmpApk.delete();
+                    return new RootShell.Result(-1, "安装包校验失败（非有效 APK 文件）");
+                }
+            }
+            if (!RootShell.hasRoot()) {
+                return new RootShell.Result(-2, "NO_ROOT");
+            }
+            if (listener != null) listener.onProgress("正在静默覆盖安装并准备重启...");
+            String stageApk = "/data/local/tmp/airbridge-update.apk";
+            RootShell.Result res = RootShell.runSu(
+                    "cp '" + tmpApk.getAbsolutePath() + "' '" + stageApk + "' && chmod 644 '" + stageApk
+                            + "' && pm install -r '" + stageApk + "' && rm -f '" + stageApk + "'");
+            tmpApk.delete();
+            return res;
+        } catch (Exception e) {
+            return new RootShell.Result(-1, e.getMessage() != null ? e.getMessage() : e.toString());
+        }
     }
 
     private static void deleteRecursive(File f) {

@@ -1,12 +1,34 @@
 /**
- * Cloudflare Worker: No-login device request uploader for AirBridge.
- * Environment variables required:
- *   GITHUB_TOKEN  - Fine-grained PAT with Issues (write) & Contents (write) on limoest/AirBridge
- *   GITHUB_REPO   - e.g. "limoest/AirBridge"
- *   REQUEST_TAG   - Release tag used to store probe archives, e.g. "device-requests"
+ * Cloudflare Worker:
+ *   POST /         -> No-login device request uploader (creates Release asset + GitHub Issue)
+ *   GET  /dl?url=  -> China-friendly download proxy strictly scoped to limoest/AirBridge
  */
 export default {
   async fetch(request, env) {
+    const reqUrl = new URL(request.url);
+    const repo = env.GITHUB_REPO || "limoest/AirBridge";
+
+    if (request.method === "GET" && reqUrl.pathname === "/dl") {
+      const target = reqUrl.searchParams.get("url") || "";
+      const allowedPrefixes = [
+        `https://github.com/${repo}/`,
+        `https://raw.githubusercontent.com/${repo}/`,
+      ];
+      if (!allowedPrefixes.some((p) => target.startsWith(p))) {
+        return new Response("Forbidden target URL", { status: 403 });
+      }
+      const upstream = await fetch(target, {
+        headers: { "User-Agent": "AirBridge-Worker-Proxy/1.0" },
+        redirect: "follow",
+      });
+      const headers = new Headers(upstream.headers);
+      headers.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, {
+        status: upstream.status,
+        headers,
+      });
+    }
+
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });
     }
@@ -23,7 +45,6 @@ export default {
       });
     }
 
-    const repo = env.GITHUB_REPO || "limoest/AirBridge";
     const tag = env.REQUEST_TAG || "device-requests";
     const ghHeaders = {
       Authorization: `Bearer ${env.GITHUB_TOKEN}`,
@@ -31,7 +52,6 @@ export default {
       "User-Agent": "AirBridge-Request-Worker",
     };
 
-    // 1. Ensure a holding release exists for uploaded probe packs
     let releaseRes = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${tag}`, {
       headers: ghHeaders,
     });
@@ -55,7 +75,6 @@ export default {
       release = await releaseRes.json();
     }
 
-    // 2. Upload the .tar.gz probe archive to the release
     const safeDev = device.replace(/[^a-zA-Z0-9._-]/g, "_");
     const assetName = `airbridge-request-${safeDev}-${Date.now()}.tar.gz`;
     const uploadUrl = release.upload_url.replace("{?name,label}", `?name=${encodeURIComponent(assetName)}`);
@@ -72,7 +91,6 @@ export default {
     }
     const asset = await assetRes.json();
 
-    // 3. Open a formatted GitHub Issue for the maintainer
     const issueRes = await fetch(`https://api.github.com/repos/${repo}/issues`, {
       method: "POST",
       headers: { ...ghHeaders, "Content-Type": "application/json" },

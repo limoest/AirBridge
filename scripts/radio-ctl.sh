@@ -127,21 +127,23 @@ stop_daemon() {
 }
 
 wait_wifi() {
-  [ "$(settings get global wifi_on 2>/dev/null || echo 0)" = 1 ] || return 0
-  for i in $(seq 1 15); do
+  for i in $(seq 1 18); do
     if cmd wifi status 2>/dev/null | grep -q 'Wifi is connected to'; then
       return 0
     fi
-    if [ "$i" = 2 ] || [ "$i" = 8 ]; then
+    if [ "$i" = 2 ] || [ "$i" = 6 ] || [ "$i" = 11 ]; then
+      if cmd wifi status 2>/dev/null | grep -q 'Wifi is disabled'; then
+        cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || svc wifi enable >/dev/null 2>&1 || true
+      fi
       cmd wifi start-scan >/dev/null 2>&1 || true
     fi
     sleep 1
   done
-  cmd wifi set-wifi-enabled disabled >/dev/null 2>&1 || true
-  sleep 1
-  cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true
-  sleep 2
-  cmd wifi start-scan >/dev/null 2>&1 || true
+  if cmd wifi status 2>/dev/null | grep -q 'Wifi is disabled'; then
+    cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || svc wifi enable >/dev/null 2>&1 || true
+    sleep 2
+    cmd wifi start-scan >/dev/null 2>&1 || true
+  fi
 }
 
 restore_service() {
@@ -160,13 +162,14 @@ restore_service() {
 
 cmd_stop() {
   ensure_root_mnt_ns "$@"
+  skip_wifi=0
+  for arg in "$@"; do
+    if [ "$arg" = "--no-wifi" ]; then skip_wifi=1; fi
+  done
   mkdir -p "$STATE" "$RADIO"
-  if [ ! -e "$STATE/saved.env" ]; then
-    stop_daemon
-    set_state STOCK_RESTORED
-    return 0
+  if [ -e "$STATE/saved.env" ]; then
+    . "$STATE/saved.env"
   fi
-  . "$STATE/saved.env"
   set_state RESTORING
   stop_daemon
   if [ -e /sys/module/wonder ]; then
@@ -203,11 +206,11 @@ cmd_stop() {
   else
     cmd wifi set-scan-always-available disabled >/dev/null 2>&1 || true
   fi
-  if [ "${saved_wifi:-1}" = 1 ]; then
-    cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true
+  if [ "$skip_wifi" = 0 ]; then
+    cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || svc wifi enable >/dev/null 2>&1 || true
+    sleep 0.5
+    svc wifi enable >/dev/null 2>&1 || true
     wait_wifi
-  else
-    cmd wifi set-wifi-enabled disabled >/dev/null 2>&1 || true
   fi
   mv "$STATE/saved.env" "$STATE/last-restored.env" 2>/dev/null || rm -f "$STATE/saved.env"
   set_state STOCK_RESTORED
@@ -228,7 +231,7 @@ cmd_start() {
 
   # If already running, recover cleanly first
   if [ -e "$STATE/saved.env" ] || [ -e /sys/module/wonder ] || [ -e /sys/module/houji_wonder_bridge ]; then
-    cmd_stop
+    cmd_stop --no-wifi
   fi
 
   [ -x "$DAEMON_BIN" ] || { echo "DAEMON_NOT_EXECUTABLE path=$DAEMON_BIN" >&2; exit 1; }

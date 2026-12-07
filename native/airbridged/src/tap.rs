@@ -1,16 +1,20 @@
-//! Linux L2 TAP interface (`airbridge0`) with NDP synthesis and dynamic peer sync.
+//! Linux L2 TAP interface (`airbridge0`) with NDP synthesis, kernel neighbor sync,
+//! active mDNS peer probing, and dynamic Qualcomm `pt_remote_peer_ctl` sync.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io;
 use std::mem::zeroed;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::Command;
+use std::time::Duration;
 
 use owly_awdl::driver::Netif;
 use owly_awdl::{Ipv6Packet, MacAddr, PeerCaps};
 use tokio::io::unix::AsyncFd;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::ndp;
 use crate::peer_ctl::PeerCtl;
@@ -27,6 +31,11 @@ fn run_ip(args: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+enum TapInject {
+    Outbound(Ipv6Packet),
+    InboundEth(Vec<u8>),
+}
+
 pub struct Tap {
     fd: AsyncFd<OwnedFd>,
     rx_buf: Vec<u8>,
@@ -35,6 +44,10 @@ pub struct Tap {
     active_peers: BTreeSet<MacAddr>,
     pending_tx: VecDeque<Ipv6Packet>,
     mdns_scratch: Vec<u8>,
+    inject_tx: mpsc::UnboundedSender<TapInject>,
+    inject_rx: mpsc::UnboundedReceiver<TapInject>,
+    discovery_tasks: BTreeMap<MacAddr, JoinHandle<()>>,
+    neigh_tx: mpsc::UnboundedSender<(MacAddr, bool)>,
 }
 
 impl Tap {
@@ -75,6 +88,24 @@ impl Tap {
         run_ip(&["-6", "addr", "add", &ll, "dev", TAP_IFACE, "nodad"])?;
         run_ip(&["link", "set", "dev", TAP_IFACE, "up"])?;
 
+        let (inject_tx, inject_rx) = mpsc::unbounded_channel();
+        let (neigh_tx, mut neigh_rx) = mpsc::unbounded_channel::<(MacAddr, bool)>();
+        std::thread::Builder::new()
+            .name("airbridge-neigh".into())
+            .spawn(move || {
+                while let Some((mac, add)) = neigh_rx.blocking_recv() {
+                    let ll = mac.link_local().to_string();
+                    let mac_s = mac.to_string();
+                    if add {
+                        let _ = run_ip(&[
+                            "-6", "neigh", "replace", &ll, "lladdr", &mac_s, "dev", TAP_IFACE, "nud", "permanent",
+                        ]);
+                    } else {
+                        let _ = run_ip(&["-6", "neigh", "del", &ll, "dev", TAP_IFACE]);
+                    }
+                }
+            })?;
+
         Ok(Self {
             fd: unsafe { AsyncFd::register(fd)? },
             rx_buf: vec![0u8; RX_BUF_SIZE],
@@ -83,6 +114,10 @@ impl Tap {
             active_peers: BTreeSet::new(),
             pending_tx: VecDeque::new(),
             mdns_scratch: Vec::with_capacity(2048),
+            inject_tx,
+            inject_rx,
+            discovery_tasks: BTreeMap::new(),
+            neigh_tx,
         })
     }
 
@@ -105,6 +140,55 @@ impl Tap {
 
     fn write_eth(&self, eth: &[u8]) {
         Self::write_eth_fd(self.fd.get_ref().as_raw_fd(), eth);
+    }
+
+    fn start_peer_discovery(&mut self, mac: MacAddr) {
+        let _ = self.neigh_tx.send((mac, true));
+        if let Some(prev) = self.discovery_tasks.remove(&mac) {
+            prev.abort();
+        }
+        let own = self.own;
+        let _ = self.inject_tx.send(TapInject::Outbound(
+            ndp::build_airdrop_mdns_ptr_query(own, mac, true),
+        ));
+        let _ = self.inject_tx.send(TapInject::Outbound(
+            ndp::build_airdrop_mdns_ptr_query(own, MacAddr([0x33, 0x33, 0, 0, 0, 0xfb]), true),
+        ));
+        let tx = self.inject_tx.clone();
+        let handle = tokio::spawn(async move {
+            for delay_ms in [80u64, 250, 700, 1200] {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                let _ = tx.send(TapInject::Outbound(
+                    ndp::build_airdrop_mdns_ptr_query(own, mac, true),
+                ));
+                let _ = tx.send(TapInject::InboundEth(
+                    ndp::build_airdrop_mdns_ptr_query(mac, MacAddr([0x33, 0x33, 0, 0, 0, 0xfb]), false)
+                        .to_ethernet(),
+                ));
+            }
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if tx
+                    .send(TapInject::Outbound(
+                        ndp::build_airdrop_mdns_ptr_query(own, mac, true),
+                    ))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.discovery_tasks.insert(mac, handle);
+    }
+
+    fn handle_inject(&self, inj: TapInject) -> Option<Ipv6Packet> {
+        match inj {
+            TapInject::Outbound(pkt) => Some(pkt),
+            TapInject::InboundEth(eth) => {
+                self.write_eth(&eth);
+                None
+            }
+        }
     }
 
     fn read_tap_raw(
@@ -137,8 +221,6 @@ impl Tap {
                 Self::write_eth_fd(raw_fd, &na_eth);
                 continue;
             }
-            // Fan out local multicast mDNS queries over L2 unicast to active peers as well,
-            // improving discovery reliability on cross-channel Apple devices.
             if is_multicast_mdns_query(&pkt) {
                 for &peer_mac in active_peers {
                     pending_tx.push_back(Ipv6Packet {
@@ -151,16 +233,6 @@ impl Tap {
             return Ok(Some(pkt));
         }
     }
-
-    fn read_tap_once(&mut self) -> io::Result<Option<Ipv6Packet>> {
-        Self::read_tap_raw(
-            self.fd.get_ref().as_raw_fd(),
-            &mut self.rx_buf,
-            self.own,
-            &self.active_peers,
-            &mut self.pending_tx,
-        )
-    }
 }
 
 fn is_multicast_mdns_query(pkt: &Ipv6Packet) -> bool {
@@ -172,7 +244,15 @@ fn is_multicast_mdns_query(pkt: &Ipv6Packet) -> bool {
 
 impl Netif for Tap {
     async fn recv(&mut self) -> io::Result<Ipv6Packet> {
+        if let Some(pkt) = self.pending_tx.pop_front() {
+            return Ok(pkt);
+        }
         loop {
+            while let Ok(inj) = self.inject_rx.try_recv() {
+                if let Some(pkt) = self.handle_inject(inj) {
+                    return Ok(pkt);
+                }
+            }
             if let Some(pkt) = Self::read_tap_raw(
                 self.fd.get_ref().as_raw_fd(),
                 &mut self.rx_buf,
@@ -182,23 +262,47 @@ impl Netif for Tap {
             )? {
                 return Ok(pkt);
             }
-            let mut guard = self.fd.readable().await?;
-            match Self::read_tap_raw(
-                self.fd.get_ref().as_raw_fd(),
-                &mut self.rx_buf,
-                self.own,
-                &self.active_peers,
-                &mut self.pending_tx,
-            ) {
-                Ok(Some(pkt)) => return Ok(pkt),
-                Ok(None) => guard.clear_ready(),
-                Err(e) => return Err(e),
+            tokio::select! {
+                biased;
+                maybe = self.inject_rx.recv() => {
+                    let Some(inj) = maybe else {
+                        return Err(io::ErrorKind::BrokenPipe.into());
+                    };
+                    if let Some(pkt) = self.handle_inject(inj) {
+                        return Ok(pkt);
+                    }
+                }
+                guard = self.fd.readable() => {
+                    let mut guard = guard?;
+                    match Self::read_tap_raw(
+                        self.fd.get_ref().as_raw_fd(),
+                        &mut self.rx_buf,
+                        self.own,
+                        &self.active_peers,
+                        &mut self.pending_tx,
+                    ) {
+                        Ok(Some(pkt)) => return Ok(pkt),
+                        Ok(None) => guard.clear_ready(),
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         }
     }
 
     fn try_recv(&mut self) -> io::Result<Option<Ipv6Packet>> {
-        self.read_tap_once()
+        while let Ok(inj) = self.inject_rx.try_recv() {
+            if let Some(pkt) = self.handle_inject(inj) {
+                return Ok(Some(pkt));
+            }
+        }
+        Self::read_tap_raw(
+            self.fd.get_ref().as_raw_fd(),
+            &mut self.rx_buf,
+            self.own,
+            &self.active_peers,
+            &mut self.pending_tx,
+        )
     }
 
     fn deliver(&mut self, packet: Ipv6Packet) {
@@ -226,11 +330,13 @@ impl Netif for Tap {
     fn peer_up(&mut self, mac: MacAddr) {
         self.active_peers.insert(mac);
         self.peer_ctl.peer_up(mac, None);
+        self.start_peer_discovery(mac);
     }
 
     fn peer_up_caps(&mut self, mac: MacAddr, caps: PeerCaps) {
         self.active_peers.insert(mac);
         self.peer_ctl.peer_up(mac, Some(caps));
+        self.start_peer_discovery(mac);
     }
 
     fn peer_caps(&mut self, mac: MacAddr, caps: PeerCaps) {
@@ -240,5 +346,9 @@ impl Netif for Tap {
     fn peer_down(&mut self, mac: MacAddr) {
         self.active_peers.remove(&mac);
         self.peer_ctl.peer_down(mac);
+        if let Some(task) = self.discovery_tasks.remove(&mac) {
+            task.abort();
+        }
+        let _ = self.neigh_tx.send((mac, false));
     }
 }

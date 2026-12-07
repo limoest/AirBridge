@@ -27,10 +27,26 @@ pub struct Registration {
     _stop: oneshot::Sender<()>,
 }
 
+enum BrowseCmd {
+    Refresh,
+    Forget(String),
+}
+
 /// A running browse, which stops when dropped.
 pub struct Browse {
     pub events: mpsc::Receiver<mdns::BrowseEvent>,
+    cmd: mpsc::UnboundedSender<BrowseCmd>,
     _stop: oneshot::Sender<()>,
+}
+
+impl Browse {
+    pub fn refresh(&self) {
+        let _ = self.cmd.send(BrowseCmd::Refresh);
+    }
+
+    pub fn forget(&self, instance: impl Into<String>) {
+        let _ = self.cmd.send(BrowseCmd::Forget(instance.into()));
+    }
 }
 
 impl Mdns {
@@ -63,11 +79,13 @@ impl Mdns {
     pub async fn browse(&self) -> io::Result<Browse> {
         let socket = self.socket()?;
         let (events, rx) = mpsc::channel(64);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let (stop, stopped) = oneshot::channel::<()>();
         let this = self.clone();
         tokio::spawn(async move { this.browse_loop(socket, events, stopped).await });
         Ok(Browse {
             events: rx,
+            cmd: cmd_tx,
             _stop: stop,
         })
     }
@@ -80,6 +98,7 @@ impl Mdns {
         let (registration_stop, mut registered) = oneshot::channel::<()>();
         let (browse_stop, mut browsing) = oneshot::channel::<()>();
         let (events, rx) = mpsc::channel(64);
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let this = self.clone();
         tokio::spawn(async move {
             let group = this.group();
@@ -93,6 +112,15 @@ impl Mdns {
                     _ = &mut registered => break,
                     _ = &mut browsing => break,
                     _ = events.closed() => break,
+                    Some(cmd) = cmd_rx.recv() => match cmd {
+                        BrowseCmd::Refresh => {
+                            let query = browser.trigger_query(Instant::now());
+                            let _ = socket.send_to(&query, group).await;
+                        }
+                        BrowseCmd::Forget(inst) => {
+                            browser.forget(&inst);
+                        }
+                    },
                     _ = sleep(next.saturating_duration_since(Instant::now())) => {
                         let now = Instant::now();
                         if announcer.on_timer(now) {
@@ -119,7 +147,7 @@ impl Mdns {
             }
             let _ = socket.send_to(&service.goodbye(), group).await;
         });
-        Ok((Registration { _stop: registration_stop }, Browse { events: rx, _stop: browse_stop }))
+        Ok((Registration { _stop: registration_stop }, Browse { events: rx, cmd: cmd_tx, _stop: browse_stop }))
     }
 
     fn socket(&self) -> io::Result<UdpSocket> {

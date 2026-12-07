@@ -729,6 +729,16 @@ impl Browser {
         Some(self.query())
     }
 
+    pub fn trigger_query(&mut self, now: Instant) -> Vec<u8> {
+        self.interval = Duration::from_secs(1);
+        self.next_query = now + self.interval;
+        self.query()
+    }
+
+    pub fn forget(&mut self, instance: &str) {
+        self.instances.remove(instance);
+    }
+
     fn query(&self) -> Vec<u8> {
         let mut questions = vec![Question {
             name: Name::service(),

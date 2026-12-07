@@ -92,6 +92,53 @@ fn write_status(dir: &Path, state: &Value) -> io::Result<()> {
     fs::rename(tmp, dir.join("status.json"))
 }
 
+fn is_uuid_like(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() == 36 {
+        let b = t.as_bytes();
+        if b[8] == b'-' && b[13] == b'-' && b[18] == b'-' && b[23] == b'-' {
+            return b
+                .iter()
+                .enumerate()
+                .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit());
+        }
+    }
+    (t.len() == 32 || t.len() == 12) && t.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn sanitize_peer_text(s: Option<&str>) -> Option<String> {
+    let raw = s?;
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if cleaned.is_empty() || is_uuid_like(&cleaned) {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn device_class_label(devclass: Option<u8>) -> &'static str {
+    match devclass {
+        Some(1) => "Mac",
+        Some(2) => "iPhone / iPad",
+        Some(8) => "Apple TV",
+        _ => "Apple 设备",
+    }
+}
+
+fn short_tag(mac: &str, instance: &str) -> String {
+    let hex: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() >= 4 {
+        return hex[hex.len() - 4..].to_ascii_uppercase();
+    }
+    let inst: String = instance.chars().take(4).collect();
+    inst.to_ascii_uppercase()
+}
+
 fn build_peer_list(
     receivers: &HashMap<String, DiscoveredPeer>,
     awdl_peers: &[PeerInfo],
@@ -102,24 +149,85 @@ fn build_peer_list(
             let awdl = awdl_peers
                 .iter()
                 .find(|p| p.mac.to_string().eq_ignore_ascii_case(&r.mac));
-            let display = r
-                .computer_name
-                .clone()
-                .or_else(|| awdl.map(|p| p.name.clone()).filter(|n| !n.is_empty()))
-                .unwrap_or_else(|| format!("Apple ({})", &r.instance));
+            let resolved_name = sanitize_peer_text(r.computer_name.as_deref());
+            let awdl_clean = awdl.and_then(|p| sanitize_peer_text(Some(p.name.as_str())));
+            let devclass = awdl.map(|p| p.devclass);
+            let name_resolved = resolved_name.is_some();
+            let display = resolved_name
+                .or(awdl_clean)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} · {}",
+                        device_class_label(devclass),
+                        short_tag(&r.mac, &r.instance)
+                    )
+                });
+            let model = sanitize_peer_text(r.model_name.as_deref())
+                .unwrap_or_else(|| device_class_label(devclass).to_owned());
             json!({
                 "instance": r.instance,
                 "name": display,
-                "model": r.model_name.clone().unwrap_or_default(),
+                "nameResolved": name_resolved,
+                "model": model,
                 "mac": r.mac,
                 "rssi": awdl.map(|p| p.rssi),
-                "deviceClass": awdl.map(|p| p.devclass),
+                "deviceClass": devclass,
                 "ready": true
             })
         })
         .collect();
     out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     out
+}
+
+enum ProbeResult {
+    Alive {
+        inst: String,
+        cname: Option<String>,
+        mname: Option<String>,
+    },
+    Offline {
+        inst: String,
+    },
+}
+
+fn spawn_discover_probe(
+    inst: String,
+    addr: SocketAddrV6,
+    dev: String,
+    sid: String,
+    evict_on_none: bool,
+    ptx: mpsc::UnboundedSender<ProbeResult>,
+) {
+    tokio::spawn(async move {
+        let mut cfg = sender::Config::new(dev, sid);
+        cfg.model_name = "Android".into();
+        match Sender::new(cfg) {
+            Ok(s) => match s.discover(addr).await {
+                Ok(Some(info)) => {
+                    tracing::info!(instance = %inst, name = %info.computer_name, model = ?info.model_name, "Discover resolved peer");
+                    let _ = ptx.send(ProbeResult::Alive {
+                        inst,
+                        cname: Some(info.computer_name),
+                        mname: info.model_name,
+                    });
+                }
+                Ok(None) => {
+                    tracing::debug!(instance = %inst, evict_on_none, "Discover returned no computer_name (Contacts Only or Off)");
+                    if evict_on_none {
+                        let _ = ptx.send(ProbeResult::Offline { inst });
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(instance = %inst, err = %e, "Discover probe failed; marking peer offline");
+                    let _ = ptx.send(ProbeResult::Offline { inst });
+                }
+            },
+            Err(e) => {
+                tracing::debug!(instance = %inst, err = %e, "Sender::new failed during probe");
+            }
+        }
+    });
 }
 
 pub async fn run(
@@ -154,6 +262,9 @@ async fn serve(
     fs::create_dir_all(app_dir.join("commands"))?;
     fs::create_dir_all(app_dir.join("received"))?;
     fs::create_dir_all(app_dir.join("outbox"))?;
+    for sub in ["commands", "received", "outbox"] {
+        let _ = hand_over_to_app(&app_dir.join(sub), app_uid, app_dir);
+    }
 
     let scope = unsafe { libc::if_nametoindex(c"airbridge0".as_ptr()) };
     if scope == 0 {
@@ -200,7 +311,11 @@ async fn serve(
     );
 
     let mut receivers: HashMap<String, DiscoveredPeer> = HashMap::new();
+    let mut known_names: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let mut last_probe_at: HashMap<String, Instant> = HashMap::new();
     let mut pending_asks: HashMap<u64, Request> = HashMap::new();
+    let mut active_recv_meta: (String, String) = ("Apple 设备".into(), "文件".into());
+    let mut transfer_seq: u64 = 0;
     let mut state = json!({
         "session": session,
         "state": "ready",
@@ -212,18 +327,24 @@ async fn serve(
         "sendBusy": false,
         "transfer": null,
         "receivedFiles": [],
-        "message": "AirBridge ready — discoverable by iPhone / Mac"
+        "message": "隔空投送已就绪 · 可被 iPhone / Mac 发现"
     });
     write_status(app_dir, &state)?;
 
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<Value>();
-    let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<(String, Option<String>, Option<String>)>();
+    let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<ProbeResult>();
+    let mut prev_awdl_macs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
 
     loop {
         tokio::select! {
             _ = awdl_peers.changed() => {
                 let raw: Vec<PeerInfo> = awdl_peers.borrow_and_update().clone();
+                let cur_macs: std::collections::HashSet<String> = raw.iter().map(|p| p.mac.to_string()).collect();
+                if cur_macs.iter().any(|m| !prev_awdl_macs.contains(m)) {
+                    browse.refresh();
+                }
+                prev_awdl_macs = cur_macs;
                 state["rawAwdlPeers"] = json!(raw.iter().map(|p| json!({
                     "mac": p.mac.to_string(),
                     "name": p.name,
@@ -237,63 +358,133 @@ async fn serve(
                     if found.addr == own.link_local() {
                         continue;
                     }
+                    tracing::info!(instance = %found.instance, addr = %found.addr, flags = found.flags, "mDNS AirDrop peer found");
                     let addr = SocketAddrV6::new(found.addr, found.port, 0, scope);
                     let mac = MacAddr::from_link_local(found.addr)
                         .map(|m| m.to_string())
                         .unwrap_or_default();
-                    let need_probe = !receivers.contains_key(&found.instance);
+                    let mac_key = mac.to_ascii_lowercase();
+                    let prev_cname = receivers
+                        .get(&found.instance)
+                        .and_then(|p| p.computer_name.clone())
+                        .or_else(|| known_names.get(&mac_key).and_then(|k| k.0.clone()));
+                    let prev_mname = receivers
+                        .get(&found.instance)
+                        .and_then(|p| p.model_name.clone())
+                        .or_else(|| known_names.get(&mac_key).and_then(|k| k.1.clone()));
+                    let need_probe = prev_cname.is_none() || !receivers.contains_key(&found.instance);
                     receivers.insert(
                         found.instance.clone(),
                         DiscoveredPeer {
                             instance: found.instance.clone(),
                             addr,
                             flags: found.flags,
-                            computer_name: receivers.get(&found.instance).and_then(|p| p.computer_name.clone()),
-                            model_name: receivers.get(&found.instance).and_then(|p| p.model_name.clone()),
+                            computer_name: prev_cname,
+                            model_name: prev_mname,
                             mac,
                         },
                     );
                     if need_probe {
-                        let inst = found.instance.clone();
-                        let ptx = probe_tx.clone();
-                        let dev = device_name.to_owned();
-                        let sid = id.clone();
-                        tokio::spawn(async move {
-                            let mut cfg = sender::Config::new(dev, sid);
-                            cfg.model_name = "Android".into();
-                            if let Ok(s) = Sender::new(cfg)
-                                && let Ok(Some(info)) = s.discover(addr).await
-                            {
-                                let _ = ptx.send((inst, Some(info.computer_name), info.model_name));
-                            }
-                        });
+                        last_probe_at.insert(found.instance.clone(), Instant::now());
+                        spawn_discover_probe(
+                            found.instance.clone(),
+                            addr,
+                            device_name.to_owned(),
+                            id.clone(),
+                            false,
+                            probe_tx.clone(),
+                        );
                     }
                     let raw = awdl_peers.borrow().clone();
                     state["peers"] = json!(build_peer_list(&receivers, &raw));
                 }
                 BrowseEvent::Lost(instance) => {
                     receivers.remove(&instance);
+                    last_probe_at.remove(&instance);
                     let raw = awdl_peers.borrow().clone();
                     state["peers"] = json!(build_peer_list(&receivers, &raw));
                 }
             },
-            Some((inst, cname, mname)) = probe_rx.recv() => {
-                if let Some(entry) = receivers.get_mut(&inst) {
-                    entry.computer_name = cname;
-                    entry.model_name = mname;
-                    let raw = awdl_peers.borrow().clone();
-                    state["peers"] = json!(build_peer_list(&receivers, &raw));
+            Some(res) = probe_rx.recv() => match res {
+                ProbeResult::Alive { inst, cname, mname } => {
+                    if let Some(entry) = receivers.get_mut(&inst) {
+                        let clean_c = sanitize_peer_text(cname.as_deref());
+                        let clean_m = sanitize_peer_text(mname.as_deref());
+                        if clean_c.is_some() {
+                            entry.computer_name = clean_c.clone();
+                        }
+                        if clean_m.is_some() {
+                            entry.model_name = clean_m.clone();
+                        }
+                        if clean_c.is_some() || clean_m.is_some() {
+                            let k = known_names.entry(entry.mac.to_ascii_lowercase()).or_insert((None, None));
+                            if clean_c.is_some() { k.0 = clean_c; }
+                            if clean_m.is_some() { k.1 = clean_m; }
+                        }
+                        let raw = awdl_peers.borrow().clone();
+                        state["peers"] = json!(build_peer_list(&receivers, &raw));
+                    }
                 }
-            }
+                ProbeResult::Offline { inst } => {
+                    if receivers.remove(&inst).is_some() {
+                        last_probe_at.remove(&inst);
+                        browse.forget(inst);
+                        let raw = awdl_peers.borrow().clone();
+                        state["peers"] = json!(build_peer_list(&receivers, &raw));
+                    }
+                }
+            },
             Some(event) = rx_events.recv() => match event {
-                ReceiverEvent::Discovered { .. } => {
-                    state["message"] = json!("Nearby Apple device discovered us");
+                ReceiverEvent::Discovered { peer, request } => {
+                    state["message"] = json!("附近 Apple 设备已发现本机");
+                    if let Some(pmac) = MacAddr::from_link_local(*peer.ip()).map(|m| m.to_string().to_ascii_lowercase()) {
+                        let cname = sanitize_peer_text(request.sender_computer_name.as_deref());
+                        let mname = sanitize_peer_text(request.sender_model_name.as_deref());
+                        if cname.is_some() || mname.is_some() {
+                            let k = known_names.entry(pmac.clone()).or_insert((None, None));
+                            if cname.is_some() { k.0 = cname.clone(); }
+                            if mname.is_some() { k.1 = mname.clone(); }
+                            for entry in receivers.values_mut() {
+                                if entry.mac.eq_ignore_ascii_case(&pmac) {
+                                    if cname.is_some() { entry.computer_name = cname.clone(); }
+                                    if mname.is_some() { entry.model_name = mname.clone(); }
+                                }
+                            }
+                            let raw = awdl_peers.borrow().clone();
+                            state["peers"] = json!(build_peer_list(&receivers, &raw));
+                        }
+                    }
                 }
                 ReceiverEvent::Request(req) => {
+                    if let Some(pmac) = MacAddr::from_link_local(*req.peer.ip()).map(|m| m.to_string().to_ascii_lowercase()) {
+                        let cname = sanitize_peer_text(Some(req.ask.sender_computer_name.as_str()));
+                        let mname = sanitize_peer_text(Some(req.ask.sender_model_name.as_str()));
+                        if cname.is_some() || mname.is_some() {
+                            let k = known_names.entry(pmac.clone()).or_insert((None, None));
+                            if cname.is_some() { k.0 = cname.clone(); }
+                            if mname.is_some() { k.1 = mname.clone(); }
+                            for entry in receivers.values_mut() {
+                                if entry.mac.eq_ignore_ascii_case(&pmac) {
+                                    if cname.is_some() { entry.computer_name = cname.clone(); }
+                                    if mname.is_some() { entry.model_name = mname.clone(); }
+                                }
+                            }
+                            let raw = awdl_peers.borrow().clone();
+                            state["peers"] = json!(build_peer_list(&receivers, &raw));
+                        }
+                    }
                     let files = match &req.ask.offer {
                         Offer::Files(files) => files.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
                         Offer::Urls(urls) => urls.clone(),
                     };
+                    let summary = if files.is_empty() {
+                        "文件".into()
+                    } else if files.len() == 1 {
+                        files[0].clone()
+                    } else {
+                        format!("{} 等 {} 项", files[0], files.len())
+                    };
+                    active_recv_meta = (req.ask.sender_computer_name.clone(), summary);
                     pending_asks.clear();
                     state["pendingRequest"] = json!({
                         "id": req.id,
@@ -308,13 +499,16 @@ async fn serve(
                         state["pendingRequest"] = Value::Null;
                     }
                 }
-                ReceiverEvent::Progress { id: _, written, wire_bytes, total, elapsed } => {
+                ReceiverEvent::Progress { id, written, wire_bytes, total, elapsed } => {
                     let secs = elapsed.as_secs_f64();
                     let mbps = if secs > 0.0 { (written as f64 / 1_000_000.0) / secs } else { 0.0 };
                     state["transfer"] = json!({
+                        "id": format!("recv-{id}"),
                         "active": true,
                         "ok": Value::Null,
                         "direction": "recv",
+                        "peerName": active_recv_meta.0,
+                        "label": active_recv_meta.1,
                         "bytes": written,
                         "wireBytes": wire_bytes,
                         "total": total,
@@ -322,18 +516,21 @@ async fn serve(
                         "speedMbps": mbps
                     });
                 }
-                ReceiverEvent::Received { id: _, paths, bytes, wire_bytes, duration } => {
+                ReceiverEvent::Received { id, paths, bytes, wire_bytes, duration } => {
                     for p in &paths {
                         let _ = hand_over_to_app(p, app_uid, app_dir);
                     }
                     let secs = duration.as_secs_f64();
                     let mbps = if secs > 0.0 { (bytes as f64 / 1_000_000.0) / secs } else { 0.0 };
                     state["receivedFiles"] = json!(paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
-                    state["message"] = json!(format!("Received {} item(s) ({:.2} MB/s)", paths.len(), mbps));
+                    state["message"] = json!(format!("已接收 {} 项 ({:.2} MB/s)", paths.len(), mbps));
                     state["transfer"] = json!({
+                        "id": format!("recv-{id}"),
                         "active": false,
                         "ok": true,
                         "direction": "recv",
+                        "peerName": active_recv_meta.0,
+                        "label": active_recv_meta.1,
                         "files": paths.len(),
                         "bytes": bytes,
                         "wireBytes": wire_bytes,
@@ -342,16 +539,32 @@ async fn serve(
                         "speedMbps": mbps
                     });
                 }
-                ReceiverEvent::Urls { id: _, urls } => {
+                ReceiverEvent::Urls { id, urls } => {
                     state["receivedUrls"] = json!(urls);
-                    state["message"] = json!(format!("Received {} URL(s)", urls.len()));
-                }
-                ReceiverEvent::Failed { id: _, reason } => {
-                    state["message"] = json!(format!("Receive failed: {reason}"));
+                    state["message"] = json!(format!("已接收 {} 条链接", urls.len()));
                     state["transfer"] = json!({
+                        "id": format!("recv-url-{id}"),
+                        "active": false,
+                        "ok": true,
+                        "direction": "recv",
+                        "peerName": active_recv_meta.0,
+                        "label": urls.first().cloned().unwrap_or_else(|| "链接".into()),
+                        "files": urls.len(),
+                        "bytes": 0,
+                        "total": 0,
+                        "elapsedMs": 0,
+                        "speedMbps": 0.0
+                    });
+                }
+                ReceiverEvent::Failed { id, reason } => {
+                    state["message"] = json!(format!("接收失败：{reason}"));
+                    state["transfer"] = json!({
+                        "id": format!("recv-{id}"),
                         "active": false,
                         "ok": false,
                         "direction": "recv",
+                        "peerName": active_recv_meta.0,
+                        "label": active_recv_meta.1,
                         "error": reason
                     });
                 }
@@ -364,6 +577,28 @@ async fn serve(
                 }
             }
             _ = tick.tick() => {
+                let now = Instant::now();
+                for (inst, peer) in &receivers {
+                    let interval = if peer.computer_name.is_none() {
+                        Duration::from_secs(3)
+                    } else {
+                        Duration::from_secs(8)
+                    };
+                    if last_probe_at
+                        .get(inst)
+                        .is_none_or(|t| now.duration_since(*t) >= interval)
+                    {
+                        last_probe_at.insert(inst.clone(), now);
+                        spawn_discover_probe(
+                            inst.clone(),
+                            peer.addr,
+                            device_name.to_owned(),
+                            id.clone(),
+                            peer.computer_name.is_some(),
+                            probe_tx.clone(),
+                        );
+                    }
+                }
                 if let Ok(entries) = fs::read_dir(app_dir.join("commands")) {
                     for entry in entries.flatten() {
                         let path = entry.path();
@@ -380,23 +615,27 @@ async fn serve(
                         };
                         match cmd["op"].as_str().unwrap_or("") {
                             "accept" => {
-                                if let Some(req) = cmd["id"].as_u64().and_then(|rid| pending_asks.remove(&rid)) {
+                                let rid = cmd["id"].as_u64();
+                                tracing::info!(?rid, pending_count = pending_asks.len(), "command accept");
+                                if let Some(req) = rid.and_then(|id| pending_asks.remove(&id)) {
                                     req.accept();
                                     state["pendingRequest"] = Value::Null;
-                                    state["message"] = json!("Receiving...");
+                                    state["message"] = json!("正在接收文件...");
                                 }
                             }
                             "decline" => {
-                                if let Some(req) = cmd["id"].as_u64().and_then(|rid| pending_asks.remove(&rid)) {
+                                let rid = cmd["id"].as_u64();
+                                tracing::info!(?rid, "command decline");
+                                if let Some(req) = rid.and_then(|id| pending_asks.remove(&id)) {
                                     req.decline();
                                     state["pendingRequest"] = Value::Null;
-                                    state["message"] = json!("Declined");
+                                    state["message"] = json!("已拒绝接收");
                                 }
                             }
                             "send" if state["sendBusy"] != true => {
                                 let target = cmd["target"].as_str().unwrap_or("");
                                 let Some(peer) = receivers.get(target).cloned() else {
-                                    state["message"] = json!("Target device is no longer visible");
+                                    state["message"] = json!("目标设备已离线");
                                     continue;
                                 };
                                 let allowed_dir = app_dir.join("outbox").canonicalize().unwrap_or_else(|_| app_dir.join("outbox"));
@@ -413,7 +652,7 @@ async fn serve(
                                     }
                                 }
                                 if files.is_empty() {
-                                    state["message"] = json!("No valid files to send");
+                                    state["message"] = json!("未选择有效文件");
                                     continue;
                                 }
                                 let total_bytes: u64 = files
@@ -421,15 +660,47 @@ async fn serve(
                                     .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
                                     .sum();
                                 let file_count = files.len();
+                                let first_name = files
+                                    .first()
+                                    .and_then(|p| p.file_name())
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "文件".into());
+                                let item_label = if file_count > 1 {
+                                    format!("{first_name} 等 {file_count} 项")
+                                } else {
+                                    first_name
+                                };
+                                let peer_display = peer
+                                    .computer_name
+                                    .clone()
+                                    .unwrap_or_else(|| format!("Apple ({})", peer.instance));
+                                transfer_seq += 1;
+                                let tid = format!("send-{transfer_seq}");
                                 let tx = bg_tx.clone();
                                 let dev = device_name.to_owned();
                                 let mname = model_name.to_owned();
                                 let sid = id.clone();
                                 state["sendBusy"] = json!(true);
-                                state["message"] = json!("Waiting for Apple device to accept...");
+                                state["message"] = json!("正在等待 Apple 设备确认...");
+                                state["transfer"] = json!({
+                                    "id": tid,
+                                    "active": true,
+                                    "waitingAccept": true,
+                                    "ok": Value::Null,
+                                    "direction": "send",
+                                    "peerName": peer_display,
+                                    "label": item_label,
+                                    "bytes": 0,
+                                    "total": total_bytes,
+                                    "elapsedMs": 0,
+                                    "speedMbps": 0.0
+                                });
                                 tokio::spawn(async move {
                                     let (ptx, mut prx) = mpsc::unbounded_channel();
                                     let mon_tx = tx.clone();
+                                    let tid_m = tid.clone();
+                                    let p_m = peer_display.clone();
+                                    let l_m = item_label.clone();
                                     let monitor = tokio::spawn(async move {
                                         let mut started: Option<Instant> = None;
                                         let mut last_emit: Option<Instant> = None;
@@ -440,9 +711,10 @@ async fn serve(
                                                     started = Some(now);
                                                     last_emit = Some(now);
                                                     let _ = mon_tx.send(json!({
-                                                        "message": "Accepted, uploading...",
+                                                        "message": "对方已接受，正在高速传输...",
                                                         "transfer": {
-                                                            "active": true, "ok": Value::Null, "direction": "send",
+                                                            "id": tid_m, "active": true, "ok": Value::Null, "direction": "send",
+                                                            "peerName": p_m, "label": l_m,
                                                             "bytes": 0, "total": total_bytes, "elapsedMs": 0, "speedMbps": 0.0
                                                         }
                                                     }));
@@ -461,7 +733,8 @@ async fn serve(
                                                         let mbps = if secs > 0.0 { (est as f64 / 1_000_000.0) / secs } else { 0.0 };
                                                         let _ = mon_tx.send(json!({
                                                             "transfer": {
-                                                                "active": true, "ok": Value::Null, "direction": "send",
+                                                                "id": tid_m, "active": true, "ok": Value::Null, "direction": "send",
+                                                                "peerName": p_m, "label": l_m,
                                                                 "bytes": est, "total": total_bytes,
                                                                 "elapsedMs": now.duration_since(st).as_millis() as u64,
                                                                 "speedMbps": mbps
@@ -488,7 +761,8 @@ async fn serve(
                                             "sendBusy": false,
                                             "message": format!("Sent {file_count} item(s) ({:.2} MB/s)", mbps),
                                             "transfer": {
-                                                "active": false, "ok": true, "direction": "send",
+                                                "id": tid, "active": false, "ok": true, "direction": "send",
+                                                "peerName": peer_display, "label": item_label,
                                                 "files": file_count, "bytes": total_bytes, "total": total_bytes,
                                                 "elapsedMs": (secs * 1000.0) as u64, "speedMbps": mbps
                                             }
@@ -496,17 +770,26 @@ async fn serve(
                                         Ok(sender::Outcome::Declined) => json!({
                                             "sendBusy": false,
                                             "message": "Declined or timed out",
-                                            "transfer": {"active": false, "ok": false, "direction": "send"}
+                                            "transfer": {
+                                                "id": tid, "active": false, "ok": false, "direction": "send",
+                                                "peerName": peer_display, "label": item_label, "error": "对方已拒绝或超时"
+                                            }
                                         }),
                                         Ok(sender::Outcome::Failed(e)) => json!({
                                             "sendBusy": false,
                                             "message": format!("Send failed: {e}"),
-                                            "transfer": {"active": false, "ok": false, "direction": "send", "error": e}
+                                            "transfer": {
+                                                "id": tid, "active": false, "ok": false, "direction": "send",
+                                                "peerName": peer_display, "label": item_label, "error": e
+                                            }
                                         }),
                                         Err(e) => json!({
                                             "sendBusy": false,
                                             "message": format!("Send error: {e}"),
-                                            "transfer": {"active": false, "ok": false, "direction": "send", "error": e.to_string()}
+                                            "transfer": {
+                                                "id": tid, "active": false, "ok": false, "direction": "send",
+                                                "peerName": peer_display, "label": item_label, "error": e.to_string()
+                                            }
                                         }),
                                     };
                                     let _ = tx.send(patch);
@@ -516,7 +799,7 @@ async fn serve(
                                 let target = cmd["target"].as_str().unwrap_or("");
                                 let url = cmd["url"].as_str().unwrap_or("").trim().to_owned();
                                 let Some(peer) = receivers.get(target).cloned() else {
-                                    state["message"] = json!("Target device is no longer visible");
+                                    state["message"] = json!("目标设备已离线");
                                     continue;
                                 };
                                 if url.is_empty() {
@@ -528,7 +811,20 @@ async fn serve(
                                 let mname = model_name.to_owned();
                                 let sid = id.clone();
                                 state["sendBusy"] = json!(true);
-                                state["message"] = json!("Sending link to Apple device...");
+                                state["message"] = json!("正在等待 Apple 设备确认...");
+                                state["transfer"] = json!({
+                                    "id": format!("send-url-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)),
+                                    "active": true,
+                                    "waitingAccept": true,
+                                    "ok": Value::Null,
+                                    "direction": "send",
+                                    "peerName": peer.computer_name.as_deref().unwrap_or("Apple 设备"),
+                                    "label": "链接",
+                                    "bytes": 0,
+                                    "total": 1,
+                                    "elapsedMs": 0,
+                                    "speedMbps": 0.0
+                                });
                                 tokio::spawn(async move {
                                     let mut cfg = sender::Config::new(dev, sid);
                                     cfg.model_name = mname;
@@ -560,6 +856,24 @@ async fn serve(
                                     };
                                     let _ = tx.send(patch);
                                 });
+                            }
+                            "refresh" => {
+                                browse.refresh();
+                                let now = Instant::now();
+                                for (inst, peer) in &receivers {
+                                    last_probe_at.insert(inst.clone(), now);
+                                    spawn_discover_probe(
+                                        inst.clone(),
+                                        peer.addr,
+                                        device_name.to_owned(),
+                                        id.clone(),
+                                        true,
+                                        probe_tx.clone(),
+                                    );
+                                }
+                                let raw = awdl_peers.borrow().clone();
+                                state["peers"] = json!(build_peer_list(&receivers, &raw));
+                                state["message"] = json!("正在刷新附近 Apple 设备...");
                             }
                             _ => {}
                         }

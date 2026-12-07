@@ -33,7 +33,7 @@ public class AirBridgeTileService extends TileService {
                 startActivityAndCollapse(open);
                 return;
             }
-            String devName = sp.getString("device_name", android.os.Build.MODEL);
+            String devName = DesignSystem.resolveDeviceName(this, sp);
             Intent start = new Intent(this, AirBridgeService.class)
                     .setAction(AirBridgeService.ACTION_START)
                     .putExtra(AirBridgeService.EXTRA_DRIVER_ID, driverId)
