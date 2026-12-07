@@ -15,15 +15,11 @@ import java.util.List;
  * 2) Promotes AirBridge near the top of the AOSP IntentResolver ShareSheet.
  */
 public class ShareSheetHook implements IXposedHookLoadPackage {
-    public static boolean isLspActive() {
-        return false;
-    }
-
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if ("dev.limoest.airbridge".equals(lpparam.packageName)) {
             try {
-                Class<?> cls = lpparam.classLoader.loadClass("dev.limoest.airbridge.ShareSheetHook");
+                Class<?> cls = lpparam.classLoader.loadClass("dev.limoest.airbridge.LspStatus");
                 Method m = cls.getDeclaredMethod("isLspActive");
                 XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override

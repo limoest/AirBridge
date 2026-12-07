@@ -325,7 +325,7 @@ public class MainActivity extends Activity {
             } else {
                 driverInstalled = false;
             }
-            boolean lspActive = ShareSheetHook.isLspActive();
+            boolean lspActive = LspStatus.isLspActive();
             runOnUiThread(() -> {
                 String rootText = probeInfo.rootOk ? ("Root: " + probeInfo.rootProvider) : "Root: 未授权";
                 String lspText = lspActive ? "LSPosed 增强: 已激活" : "LSPosed 增强: 未启用(可选)";
@@ -540,7 +540,7 @@ public class MainActivity extends Activity {
     }
 
     private void showContributeDialog() {
-        String report = DriverManager.buildDiagnosticsReport(probeInfo, ShareSheetHook.isLspActive());
+        String report = DriverManager.buildDiagnosticsReport(probeInfo, LspStatus.isLspActive());
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(48, 24, 48, 12);
