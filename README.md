@@ -17,6 +17,7 @@
 ## 📱 环境要求
 
 - 🔑 已 Root 的 Android 13+ 设备（KernelSU / APatch / Magisk）
+- 📱 当前设备已被适配（首发支持小米 14 等同平台机型，未适配机型可在 App 内申请）
 - 🍏 苹果端支持：**iOS / iPadOS 14+**、**macOS 11+**
 - 🧩 可选：LSPosed 勾选 `AirBridge` 增强系统分享面板
 
